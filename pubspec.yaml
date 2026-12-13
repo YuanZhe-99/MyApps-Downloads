@@ -1,0 +1,5 @@
+name: myapps_downloads
+version: 0.0.1-dev.0
+publish_to: none
+environment:
+  sdk: ^3.11.3
