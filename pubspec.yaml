@@ -1,5 +1,15 @@
 name: myapps_downloads
-version: 0.0.1-dev.0
+version: 1.0.0
+description: Independent pure-Dart download queue, aria2 JSON-RPC client, configurable media organizer, and local library scanner for MyApps.
 publish_to: none
+
 environment:
   sdk: ^3.11.3
+
+dependencies:
+  http: ^1.4.0
+  path: ^1.9.0
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.25.0

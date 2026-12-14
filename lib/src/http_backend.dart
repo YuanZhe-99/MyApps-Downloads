@@ -1,0 +1,233 @@
+/// Pure-Dart resumable HTTP(S) direct downloader for non-magnet media targets.
+library;
+
+import 'dart:async';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+import 'package:path/path.dart' as p;
+
+import 'layout.dart';
+
+/// Live progress snapshot emitted by `HttpDownloadBackend`.
+typedef HttpDownloadProgress = ({
+  int completedBytes,
+  int totalBytes,
+  int speedBytesPerSec,
+});
+
+/// Running direct HTTP(S) download handle supporting pause and cancellation.
+class HttpDownloadHandle {
+  final Future<File> done;
+  final Future<void> Function() pause;
+  final Future<void> Function() cancel;
+
+  /// Purpose: Expose control and completion hooks for one active HTTP download.
+  /// Inputs: Completion `done` future, `pause` callback and `cancel` callback.
+  /// Returns: `HttpDownloadHandle`.
+  /// Side effects: None.
+  /// Notes: `pause` keeps the `.part` file for Range resume; `cancel` deletes it.
+  const HttpDownloadHandle({
+    required this.done,
+    required this.pause,
+    required this.cancel,
+  });
+}
+
+/// Sentinel thrown internally when an HTTP download is paused by the user.
+class HttpDownloadPausedException implements Exception {
+  const HttpDownloadPausedException();
+}
+
+/// Sentinel thrown internally when an HTTP download is canceled by the user.
+class HttpDownloadCanceledException implements Exception {
+  const HttpDownloadCanceledException();
+}
+
+/// Pure-Dart resumable HTTP(S) downloader using `.part` staging files and HTTP `Range`.
+class HttpDownloadBackend {
+  final http.Client _client;
+  final bool _ownsClient;
+
+  /// Purpose: Create a resumable HTTP(S) downloader requiring no external binaries.
+  /// Inputs: Optional injectable `http.Client`.
+  /// Returns: `HttpDownloadBackend`.
+  /// Side effects: Allocates an HTTP client if omitted.
+  /// Notes: Used for `DownloadTargetKind.http` when aria2 is unavailable or bypassed.
+  HttpDownloadBackend({http.Client? client})
+    : _client = client ?? http.Client(),
+      _ownsClient = client == null;
+
+  /// Purpose: Dispose owned HTTP client resources.
+  /// Inputs: None.
+  /// Returns: None.
+  /// Side effects: Closes internal client when owned.
+  /// Notes: None.
+  void close() {
+    if (_ownsClient) _client.close();
+  }
+
+  /// Purpose: Start or resume downloading an HTTP(S) URI into a staging directory.
+  /// Inputs: Target `uri`, `stagingDir`, optional `suggestedFileName`, optional `headers` and `onProgress` callback.
+  /// Returns: `HttpDownloadHandle` whose `done` future resolves to the completed staged `File`.
+  /// Side effects: Performs HTTP GET (with `Range` when resuming), writes `.part` file, renames atomically on completion.
+  /// Notes: Validates `206 Partial Content` vs `200 OK` so non-range servers cleanly restart from byte 0.
+  HttpDownloadHandle start({
+    required Uri uri,
+    required Directory stagingDir,
+    String? suggestedFileName,
+    Map<String, String> headers = const {},
+    void Function(HttpDownloadProgress progress)? onProgress,
+  }) {
+    var paused = false;
+    var canceled = false;
+    StreamSubscription<List<int>>? sub;
+    IOSink? sink;
+    final completer = Completer<File>();
+
+    Future<void> run() async {
+      await stagingDir.create(recursive: true);
+      final rawName =
+          (suggestedFileName != null && suggestedFileName.trim().isNotEmpty)
+          ? suggestedFileName
+          : (uri.pathSegments.isNotEmpty && uri.pathSegments.last.isNotEmpty
+                ? Uri.decodeComponent(uri.pathSegments.last)
+                : 'download.bin');
+      final finalName = sanitizeFileName(rawName);
+      final finalFile = File(p.join(stagingDir.path, finalName));
+      final partFile = File('${finalFile.path}.part');
+
+      var existingBytes = 0;
+      if (await partFile.exists()) {
+        existingBytes = await partFile.length();
+      }
+
+      final request = http.Request('GET', uri);
+      request.headers.addAll(headers);
+      if (existingBytes > 0) {
+        request.headers['Range'] = 'bytes=$existingBytes-';
+      }
+
+      final response = await _client.send(request);
+      if (canceled) {
+        throw const HttpDownloadCanceledException();
+      }
+      if (paused) {
+        throw const HttpDownloadPausedException();
+      }
+
+      if (response.statusCode == 416 && await finalFile.exists()) {
+        completer.complete(finalFile);
+        return;
+      }
+      if (response.statusCode != 200 && response.statusCode != 206) {
+        throw HttpException(
+          'HTTP ${response.statusCode} while downloading',
+          uri: uri,
+        );
+      }
+
+      final resuming = response.statusCode == 206 && existingBytes > 0;
+      var received = resuming ? existingBytes : 0;
+      final contentLen = response.contentLength ?? -1;
+      final totalBytes = contentLen >= 0
+          ? (resuming ? existingBytes + contentLen : contentLen)
+          : 0;
+
+      sink = partFile.openWrite(
+        mode: resuming ? FileMode.append : FileMode.write,
+      );
+
+      var lastTick = DateTime.now();
+      var bytesSinceTick = 0;
+      var lastSpeed = 0;
+
+      final streamDone = Completer<void>();
+      sub = response.stream.listen(
+        (chunk) {
+          if (paused || canceled) return;
+          sink?.add(chunk);
+          received += chunk.length;
+          bytesSinceTick += chunk.length;
+          final now = DateTime.now();
+          final elapsedMs = now.difference(lastTick).inMilliseconds;
+          if (elapsedMs >= 400) {
+            lastSpeed = ((bytesSinceTick * 1000) / elapsedMs).round();
+            bytesSinceTick = 0;
+            lastTick = now;
+            onProgress?.call((
+              completedBytes: received,
+              totalBytes: totalBytes,
+              speedBytesPerSec: lastSpeed,
+            ));
+          }
+        },
+        onError: (Object err, StackTrace st) {
+          if (!streamDone.isCompleted) streamDone.completeError(err, st);
+        },
+        onDone: () {
+          if (!streamDone.isCompleted) streamDone.complete();
+        },
+        cancelOnError: true,
+      );
+
+      await streamDone.future;
+      await sink?.flush();
+      await sink?.close();
+      sink = null;
+
+      if (canceled) {
+        if (await partFile.exists()) await partFile.delete();
+        throw const HttpDownloadCanceledException();
+      }
+      if (paused) {
+        throw const HttpDownloadPausedException();
+      }
+
+      onProgress?.call((
+        completedBytes: received,
+        totalBytes: totalBytes > 0 ? totalBytes : received,
+        speedBytesPerSec: 0,
+      ));
+
+      if (await finalFile.exists()) await finalFile.delete();
+      await partFile.rename(finalFile.path);
+      if (!completer.isCompleted) completer.complete(finalFile);
+    }
+
+    run().catchError((Object err, StackTrace st) async {
+      try {
+        await sub?.cancel();
+        await sink?.close();
+      } catch (_) {}
+      if (!completer.isCompleted) completer.completeError(err, st);
+    });
+
+    return HttpDownloadHandle(
+      done: completer.future,
+      pause: () async {
+        paused = true;
+        await sub?.cancel();
+        try {
+          await sink?.flush();
+          await sink?.close();
+        } catch (_) {}
+        sink = null;
+        if (!completer.isCompleted) {
+          completer.completeError(const HttpDownloadPausedException());
+        }
+      },
+      cancel: () async {
+        canceled = true;
+        await sub?.cancel();
+        try {
+          await sink?.close();
+        } catch (_) {}
+        sink = null;
+        if (!completer.isCompleted) {
+          completer.completeError(const HttpDownloadCanceledException());
+        }
+      },
+    );
+  }
+}
