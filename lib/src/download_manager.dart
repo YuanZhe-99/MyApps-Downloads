@@ -126,6 +126,9 @@ class DownloadManager {
   final Directory stagingRoot;
   DownloadFilesystem _filesystem;
   LibraryLayoutConfig _layout;
+  String _targetLibraryId;
+  String _targetLibraryName;
+  final bool _manageInternalLibrary;
   Aria2RpcClient? _aria2;
   bool _isRemoteAria2;
   bool _autoOrganize;
@@ -156,7 +159,7 @@ class DownloadManager {
   static final Random _rng = Random();
 
   /// Purpose: Create a device-local download manager and media organizer.
-  /// Inputs: `stateDir` (device-local JSON state), `stagingRoot` (private in-progress downloads), `filesystem` (organized library destination), `layout`, optional `aria2` RPC client, `isRemoteAria2`, `autoOrganize`, optional `httpBackend`, `pollInterval`, `idGenerator` and `clock`.
+  /// Inputs: `stateDir` (device-local JSON state), `stagingRoot` (private in-progress downloads), `filesystem` (organized library destination), `layout`, optional `targetLibraryId`/`targetLibraryName`, `manageInternalLibrary` (`false` when an external `MediaLibraryHub` owns indexes), optional `aria2` RPC client, `isRemoteAria2`, `autoOrganize`, optional `httpBackend`, `pollInterval`, `idGenerator` and `clock`.
   /// Returns: `DownloadManager`.
   /// Side effects: None until `initialize()` is called.
   /// Notes: Keep `stateDir` and `stagingRoot` outside synced/backed-up directories.
@@ -165,6 +168,9 @@ class DownloadManager {
     required this.stagingRoot,
     required DownloadFilesystem filesystem,
     LibraryLayoutConfig layout = const LibraryLayoutConfig(),
+    String targetLibraryId = 'local_default',
+    String targetLibraryName = '',
+    bool manageInternalLibrary = true,
     Aria2RpcClient? aria2,
     bool isRemoteAria2 = false,
     bool autoOrganize = true,
@@ -176,6 +182,9 @@ class DownloadManager {
     DateTime Function()? clock,
   }) : _filesystem = filesystem,
        _layout = layout,
+       _targetLibraryId = targetLibraryId,
+       _targetLibraryName = targetLibraryName,
+       _manageInternalLibrary = manageInternalLibrary,
        _aria2 = aria2,
        _isRemoteAria2 = isRemoteAria2,
        _autoOrganize = autoOrganize,
@@ -197,6 +206,12 @@ class DownloadManager {
   /// Active directory organization layout.
   LibraryLayoutConfig get layout => _layout;
 
+  /// Active target library id paired with `filesystem`.
+  String get targetLibraryId => _targetLibraryId;
+
+  /// Active target library display name paired with `filesystem`.
+  String get targetLibraryName => _targetLibraryName;
+
   /// Whether completed downloads are organized automatically.
   bool get autoOrganize => _autoOrganize;
 
@@ -217,14 +232,16 @@ class DownloadManager {
     globalUploadSpeedBytes: _globalUpSpeed,
   );
 
-  /// Purpose: Update destination filesystem, organization layout, or aria2 RPC attachment at runtime.
-  /// Inputs: Optional overrides for `filesystem`, `layout`, `aria2` (with `clearAria2`), `isRemoteAria2` and `autoOrganize`.
+  /// Purpose: Update destination filesystem, organization layout, target library metadata, or aria2 RPC attachment at runtime.
+  /// Inputs: Optional overrides for `filesystem`, `layout`, `targetLibraryId`, `targetLibraryName`, `aria2` (with `clearAria2`), `isRemoteAria2` and `autoOrganize`.
   /// Returns: None.
   /// Side effects: Rebinds runtime collaborators and adjusts polling state.
   /// Notes: Caller owns closing any previously passed `Aria2RpcClient` if replaced.
   void configure({
     DownloadFilesystem? filesystem,
     LibraryLayoutConfig? layout,
+    String? targetLibraryId,
+    String? targetLibraryName,
     Aria2RpcClient? aria2,
     bool clearAria2 = false,
     bool? isRemoteAria2,
@@ -232,6 +249,8 @@ class DownloadManager {
   }) {
     if (filesystem != null) _filesystem = filesystem;
     if (layout != null) _layout = layout;
+    if (targetLibraryId != null) _targetLibraryId = targetLibraryId;
+    if (targetLibraryName != null) _targetLibraryName = targetLibraryName;
     if (clearAria2) {
       _aria2 = null;
     } else if (aria2 != null) {
@@ -240,6 +259,18 @@ class DownloadManager {
     if (isRemoteAria2 != null) _isRemoteAria2 = isRemoteAria2;
     if (autoOrganize != null) _autoOrganize = autoOrganize;
     _syncPollTimer();
+  }
+
+  /// Purpose: Clear legacy internal `_library` entries after migrating to an external `MediaLibraryHub`.
+  /// Inputs: None.
+  /// Returns: Completion.
+  /// Side effects: Empties `_library`, persists `downloads_library.json`, and emits updated snapshot.
+  /// Notes: Safe no-op if `_library` is already empty.
+  Future<void> clearInternalLibrary() async {
+    if (_library.isEmpty) return;
+    _library.clear();
+    await _persist();
+    _emit();
   }
 
   /// Purpose: Load persisted local tasks/library and recover unfinished tasks across restarts.
@@ -415,6 +446,8 @@ class DownloadManager {
       await Directory(stagingPath).create(recursive: true);
     }
 
+    final targetLibId = _targetLibraryId;
+    final targetLibName = _targetLibraryName;
     var task = DownloadTask(
       id: id,
       uri: trimmedUri,
@@ -424,6 +457,8 @@ class DownloadManager {
       releaseKey: request.releaseKey,
       provider: request.provider,
       status: DownloadTaskStatus.queued,
+      targetLibraryId: targetLibId,
+      targetLibraryName: targetLibName,
       stagingDir: stagingPath,
       createdAt: now,
       updatedAt: now,
@@ -932,8 +967,15 @@ class DownloadManager {
 
     _organizingIds.add(taskId);
     try {
+      final targetLibId = _targetLibraryId;
+      final targetLibName = _targetLibraryName;
       var task = _tasks[idx].copyWith(
         status: DownloadTaskStatus.organizing,
+        targetLibraryId: targetLibId,
+        targetLibraryName: targetLibName,
+        transferCompletedBytes: 0,
+        transferTotalBytes: 0,
+        transferSpeedBytes: 0,
         downloadSpeedBytes: 0,
         uploadSpeedBytes: 0,
         updatedAt: _clock(),
@@ -973,6 +1015,69 @@ class DownloadManager {
           ? nonPromoVideos
           : videoPaths;
 
+      // Pre-compute total transfer bytes across all videos + sidecars so progress bar is smooth 0..100%.
+      final sidecarsByVideo = <String, List<LocalSubtitleFile>>{};
+      var totalTransferBytes = 0;
+      if (selectedVideos.isNotEmpty) {
+        for (final relVideo in selectedVideos) {
+          totalTransferBytes += sizeByRel[relVideo] ?? 0;
+          final subs = discoverSidecarSubtitles(
+            relVideo,
+            usablePaths,
+            sizesByRelativePath: sizeByRel,
+          );
+          sidecarsByVideo[relVideo] = subs;
+          for (final sub in subs) {
+            totalTransferBytes += sub.sizeBytes;
+          }
+        }
+      } else {
+        for (final rel in usablePaths) {
+          totalTransferBytes += sizeByRel[rel] ?? 0;
+        }
+      }
+
+      var completedBeforeFile = 0;
+      final transferSw = Stopwatch()..start();
+      var lastSampleMs = 0;
+      var lastSampleBytes = 0;
+      var smoothedSpeed = 0;
+
+      void reportTransferProgress(int currentFileTransferred) {
+        final overall = (completedBeforeFile + currentFileTransferred).clamp(
+          0,
+          totalTransferBytes > 0
+              ? totalTransferBytes
+              : (completedBeforeFile + currentFileTransferred),
+        );
+        final elapsedMs = transferSw.elapsedMilliseconds;
+        final dtMs = elapsedMs - lastSampleMs;
+        if (dtMs >= 250) {
+          final delta = overall - lastSampleBytes;
+          if (delta >= 0) {
+            final instant = ((delta * 1000) / dtMs).round();
+            smoothedSpeed = smoothedSpeed == 0
+                ? instant
+                : ((smoothedSpeed * 3 + instant) ~/ 4);
+          }
+          lastSampleMs = elapsedMs;
+          lastSampleBytes = overall;
+        }
+        final liveIdx = _tasks.indexWhere((t) => t.id == taskId);
+        if (liveIdx < 0) return;
+        _tasks[liveIdx] = _tasks[liveIdx].copyWith(
+          transferTotalBytes: totalTransferBytes,
+          transferCompletedBytes: overall,
+          transferSpeedBytes: smoothedSpeed,
+          updatedAt: _clock(),
+        );
+        _emit();
+      }
+
+      if (totalTransferBytes > 0) {
+        reportTransferProgress(0);
+      }
+
       final outputs = <LocalMediaFile>[];
       final hint =
           task.anime ?? DownloadAnimeHint(title: task.title, episode: null);
@@ -986,11 +1091,7 @@ class DownloadManager {
               ? parsed.episode
               : (hint.episode ?? parsed.episode);
           final isExtra = parsed.isExtra;
-          final sidecars = discoverSidecarSubtitles(
-            relVideo,
-            usablePaths,
-            sizesByRelativePath: sizeByRel,
-          );
+          final sidecars = sidecarsByVideo[relVideo] ?? const [];
 
           final targetDir = _autoOrganize
               ? planEpisodeDestination(
@@ -1007,12 +1108,16 @@ class DownloadManager {
                 );
 
           final srcVideoAbs = stagingFs.resolveDirectLocalPath(relVideo)!;
+          final videoLen = sizeByRel[relVideo] ?? 0;
           final finalVideoRel = await _filesystem.importLocalFile(
             srcVideoAbs,
             targetDir.relativeDir,
             targetDir.fileName,
             moveSource: true,
+            onProgress: (sent, _) => reportTransferProgress(sent),
           );
+          completedBeforeFile += videoLen;
+          reportTransferProgress(0);
           final finalVideoName = p.posix.basename(finalVideoRel);
           final finalVideoDir = p.posix.dirname(finalVideoRel);
           final finalVideoSize = await _filesystem.fileSize(finalVideoRel);
@@ -1034,7 +1139,10 @@ class DownloadManager {
               finalVideoDir == '.' ? '' : finalVideoDir,
               plannedSubName,
               moveSource: true,
+              onProgress: (sent, _) => reportTransferProgress(sent),
             );
+            completedBeforeFile += sub.sizeBytes;
+            reportTransferProgress(0);
             final finalSubName = p.posix.basename(finalSubRel);
             final meta = inferSubtitleMeta(
               fileStem(finalVideoName),
@@ -1065,6 +1173,8 @@ class DownloadManager {
 
           final entry = LocalLibraryEntry(
             id: _idGenerator(),
+            libraryId: targetLibId,
+            libraryName: targetLibName,
             animeId: hint.animeId,
             animeTitle: hint.title,
             episode: ep,
@@ -1076,7 +1186,9 @@ class DownloadManager {
             releaseKey: task.releaseKey,
             addedAt: _clock(),
           );
-          _upsertLibraryEntry(entry);
+          if (_manageInternalLibrary) {
+            _upsertLibraryEntry(entry);
+          }
           if (onEntryOrganized != null) {
             await onEntryOrganized!(entry);
           }
@@ -1093,17 +1205,21 @@ class DownloadManager {
                   relativePath: sanitizeFileName(fileName),
                 );
           final srcAbs = stagingFs.resolveDirectLocalPath(rel)!;
+          final fileLen = sizeByRel[rel] ?? 0;
           final finalRel = await _filesystem.importLocalFile(
             srcAbs,
             dest.relativeDir,
             dest.fileName,
             moveSource: true,
+            onProgress: (sent, _) => reportTransferProgress(sent),
           );
+          completedBeforeFile += fileLen;
+          reportTransferProgress(0);
           outputs.add(
             LocalMediaFile(
               relativePath: finalRel,
               fileName: p.posix.basename(finalRel),
-              sizeBytes: sizeByRel[rel] ?? 0,
+              sizeBytes: fileLen,
               episode: hint.episode,
             ),
           );
@@ -1124,6 +1240,9 @@ class DownloadManager {
       if (currentIdx >= 0) {
         _tasks[currentIdx] = _tasks[currentIdx].copyWith(
           status: DownloadTaskStatus.completed,
+          transferTotalBytes: totalTransferBytes,
+          transferCompletedBytes: totalTransferBytes,
+          transferSpeedBytes: 0,
           outputs: outputs,
           clearStagingDir: true,
           clearError: true,
@@ -1306,6 +1425,8 @@ class DownloadManager {
 
       final entry = LocalLibraryEntry(
         id: _idGenerator(),
+        libraryId: _targetLibraryId,
+        libraryName: _targetLibraryName,
         animeId: anime.animeId,
         animeTitle: anime.title,
         episode: proposal.episode,
@@ -1322,7 +1443,12 @@ class DownloadManager {
         managedCopy: managedCopy,
         addedAt: _clock(),
       );
-      _upsertLibraryEntry(entry);
+      if (_manageInternalLibrary) {
+        _upsertLibraryEntry(entry);
+      }
+      if (onEntryOrganized != null) {
+        await onEntryOrganized!(entry);
+      }
       created.add(entry);
     }
 
@@ -1415,6 +1541,8 @@ class DownloadManager {
 
     final entry = LocalLibraryEntry(
       id: _idGenerator(),
+      libraryId: _targetLibraryId,
+      libraryName: _targetLibraryName,
       animeId: anime.animeId,
       animeTitle: anime.title,
       episode: episode,
@@ -1431,7 +1559,12 @@ class DownloadManager {
       managedCopy: true,
       addedAt: _clock(),
     );
-    _upsertLibraryEntry(entry);
+    if (_manageInternalLibrary) {
+      _upsertLibraryEntry(entry);
+    }
+    if (onEntryOrganized != null) {
+      await onEntryOrganized!(entry);
+    }
     await _persist();
     _emit();
     return entry;

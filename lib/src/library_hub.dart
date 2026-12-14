@@ -432,6 +432,70 @@ class MediaLibraryHub {
     return updated;
   }
 
+  /// Purpose: Update or clear portable playback resume metadata on one entry and persist its `.myanime_index.json`.
+  /// Inputs: `entry`, optional `positionMs`/`durationMs`/`playedAt`, or `clear = true` when finished.
+  /// Returns: Updated `LocalLibraryEntry`, or null if the library/entry is not mounted.
+  /// Side effects: Updates library's in-memory DB, mirror cache, and portable sidecar file (when online & writable).
+  /// Notes: Enables playback resume points to travel with shared SMB/USB libraries even without WebDAV sync.
+  Future<LocalLibraryEntry?> updateEntryPlaybackProgress(
+    LocalLibraryEntry entry, {
+    int? positionMs,
+    int? durationMs,
+    DateTime? playedAt,
+    bool clear = false,
+    bool persistToRoot = true,
+  }) async {
+    final lib = _libraries[entry.libraryId];
+    if (lib == null) return null;
+    final current =
+        lib.indexDb.byId(entry.id) ??
+        lib.indexDb.byPath(entry.media.relativePath);
+    if (current == null) return null;
+    final updated = clear
+        ? current.copyWith(clearPlaybackProgress: true)
+        : current.copyWith(
+            lastPositionMs: positionMs,
+            durationMs: durationMs,
+            lastPlayedAt: (playedAt ?? _clock()).toUtc(),
+          );
+    lib.indexDb.upsert(updated);
+    await lib.indexDb.save(persistToRoot && lib.online ? lib.filesystem : null);
+    return updated;
+  }
+
+  /// Purpose: Prune index entries whose backing files no longer exist in one or all online mounted libraries.
+  /// Inputs: Optional `libraryId` filter.
+  /// Returns: Total count of stale entries removed.
+  /// Side effects: Checks `filesystem.exists(...)` per entry and persists updated `.myanime_index.json` + mirror cache.
+  /// Notes: Skips entries if `exists()` throws so transient network/SMB glitches never prune live entries.
+  Future<int> pruneMissingEntries({String? libraryId}) async {
+    var totalRemoved = 0;
+    final targets = libraryId != null
+        ? [if (_libraries[libraryId] != null) _libraries[libraryId]!]
+        : _libraries.values.toList();
+    for (final lib in targets) {
+      if (!lib.online || lib.filesystem == null) continue;
+      final missingPaths = <String>[];
+      for (final entry in lib.indexDb.entries) {
+        try {
+          if (!await lib.filesystem!.exists(entry.media.relativePath)) {
+            missingPaths.add(entry.media.relativePath);
+          }
+        } catch (_) {
+          // Transient I/O error: keep entry intact.
+        }
+      }
+      if (missingPaths.isNotEmpty) {
+        final removed = lib.indexDb.removeByPaths(missingPaths);
+        if (removed > 0) {
+          totalRemoved += removed;
+          await lib.indexDb.save(lib.filesystem);
+        }
+      }
+    }
+    return totalRemoved;
+  }
+
   /// Purpose: Remove an entry from its library's portable DB and optionally delete its backing files.
   /// Inputs: `entry` and `deleteFiles` flag.
   /// Returns: `true` if removed.

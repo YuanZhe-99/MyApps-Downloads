@@ -843,9 +843,229 @@ void main() {
         expect(incScan.skippedUnchangedCount, 1);
         expect(incScan.proposals.length, 1);
         expect(incScan.proposals.single.episode, 3);
+
+        // Portable playback progress travels with `.myanime_index.json` to other devices.
+        final ep2OnA = hubA.entriesForEpisode('frieren', 2).single;
+        await hubA.updateEntryPlaybackProgress(
+          ep2OnA,
+          positionMs: 420000,
+          durationMs: 1440000,
+          playedAt: DateTime.utc(2026, 2, 1, 10, 0),
+        );
+        await hubB.refreshAllPortableIndexes();
+        final ep2OnB = hubB.entriesForEpisode('frieren', 2).single;
+        expect(ep2OnB.hasPlaybackProgress, isTrue);
+        expect(ep2OnB.lastPositionMs, 420000);
+        expect(ep2OnB.durationMs, 1440000);
+
+        await hubA.updateEntryPlaybackProgress(ep2OnA, clear: true);
+        await hubB.refreshAllPortableIndexes();
+        expect(
+          hubB.entriesForEpisode('frieren', 2).single.hasPlaybackProgress,
+          isFalse,
+        );
+
+        // Removing backing file makes `pruneMissingEntries` prune only missing entries.
+        final ep1OnA = hubA.entriesForEpisode('frieren', 1).single;
+        await File(
+          p.join(localRoot.path, ep1OnA.media.relativePath),
+        ).delete();
+        expect(await hubA.pruneMissingEntries(libraryId: 'local_1'), 1);
+        expect(hubA.entriesForEpisode('frieren', 1), isEmpty);
+        expect(hubA.entriesForEpisode('frieren', 2).length, 1);
+      },
+    );
+
+    test(
+      'manageInternalLibrary=false keeps DownloadManager._library empty and reports live transfer progress during organizing',
+      () async {
+        final tmp = await Directory.systemTemp.createTemp('myapps_dl_xfer_');
+        addTearDown(() => tmp.delete(recursive: true));
+
+        final stateDir = Directory(p.join(tmp.path, 'state'));
+        final stagingDir = Directory(p.join(tmp.path, 'staging'));
+        final smbRoot = Directory(p.join(tmp.path, 'smb_root'));
+        final cacheDir = Directory(p.join(tmp.path, 'cache'));
+
+        final fakeAria2 = _FakeAria2Server(secret: 'sec');
+        final port = await fakeAria2.start();
+        addTearDown(fakeAria2.close);
+
+        final rpc = Aria2RpcClient(
+          endpoint: Uri.parse('http://127.0.0.1:$port/jsonrpc'),
+          secret: 'sec',
+        );
+        addTearDown(rpc.close);
+
+        final smbFs = LocalDirectoryFilesystem(smbRoot);
+        final hub = MediaLibraryHub(mirrorCacheDir: cacheDir);
+        await hub.mount(
+          profile: MediaLibraryProfile(
+            id: 'smb_mac',
+            name: 'Mac mini (2024)',
+            kind: MediaLibraryKind.smb,
+            smb: const SmbSourceConfig(host: '192.168.1.2', share: 'Anime'),
+            updatedAt: DateTime.utc(2026, 1, 1),
+          ),
+          filesystem: smbFs,
+        );
+
+        final progressFs = _ProgressTrackingFilesystem(smbFs);
+        final observedOrganizingProgress = <double?>[];
+        final manager = DownloadManager(
+          stateDir: stateDir,
+          stagingRoot: stagingDir,
+          filesystem: progressFs,
+          targetLibraryId: 'smb_mac',
+          targetLibraryName: 'Mac mini (2024)',
+          manageInternalLibrary: false,
+          aria2: rpc,
+          pollInterval: const Duration(hours: 1),
+          onEntryOrganized: (entry) async {
+            await hub.recordEntry(entry.libraryId, entry);
+          },
+        );
+        await manager.initialize();
+        addTearDown(manager.dispose);
+
+        final sub = manager.updates.listen((snap) {
+          for (final t in snap.tasks) {
+            if (t.status == DownloadTaskStatus.organizing) {
+              observedOrganizingProgress.add(t.progress);
+            }
+          }
+        });
+        addTearDown(sub.cancel);
+
+        final task = await manager.enqueue(
+          const DownloadEnqueueRequest(
+            uri: 'magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc',
+            kind: DownloadTargetKind.magnet,
+            title: '[Sub] Show - 09',
+            anime: DownloadAnimeHint(
+              animeId: 'show_1',
+              title: 'Show',
+              year: 2026,
+              quarter: 2,
+              episode: 9,
+            ),
+          ),
+        );
+
+        final payload = List<int>.filled(600 * 1024, 42);
+        await File(
+          p.join(task.stagingDir!, '[Sub] Show - 09.mkv'),
+        ).writeAsBytes(payload);
+        fakeAria2.setStatus(task.gid!, {
+          'gid': task.gid!,
+          'status': 'complete',
+          'totalLength': '${payload.length}',
+          'completedLength': '${payload.length}',
+        });
+
+        await manager.pollOnce();
+
+        // Zero phantom entries inside DownloadManager._library; 1 properly tagged entry in SMB hub!
+        expect(manager.snapshot.library, isEmpty);
+        expect(hub.allEntries().length, 1);
+        final smbEntry = hub.allEntries().single;
+        expect(smbEntry.libraryId, 'smb_mac');
+        expect(smbEntry.libraryName, 'Mac mini (2024)');
+        expect(observedOrganizingProgress.whereType<double>(), isNotEmpty);
+        expect(
+          observedOrganizingProgress.whereType<double>().any((v) => v > 0 && v < 1),
+          isTrue,
+        );
+        expect(manager.snapshot.tasks.single.targetLibraryId, 'smb_mac');
+        expect(
+          manager.snapshot.tasks.single.targetLibraryName,
+          'Mac mini (2024)',
+        );
+        expect(
+          manager.snapshot.tasks.single.transferTotalBytes,
+          payload.length,
+        );
+        expect(
+          manager.snapshot.tasks.single.transferCompletedBytes,
+          payload.length,
+        );
+
+        // Verify LocalDirectoryFilesystem.copyOut reports progress too.
+        final copyProgress = <int>[];
+        final outPath = p.join(tmp.path, 'copied_out.mkv');
+        await smbFs.copyOut(
+          smbEntry.media.relativePath,
+          outPath,
+          onProgress: (done, total) => copyProgress.add(done),
+        );
+        expect(copyProgress, isNotEmpty);
+        expect(copyProgress.last, payload.length);
       },
     );
   });
+}
+
+class _ProgressTrackingFilesystem implements DownloadFilesystem {
+  final LocalDirectoryFilesystem inner;
+  _ProgressTrackingFilesystem(this.inner);
+
+  @override
+  Future<void> copyOut(
+    String relativePath,
+    String destinationLocalPath, {
+    TransferProgressCallback? onProgress,
+  }) => inner.copyOut(relativePath, destinationLocalPath, onProgress: onProgress);
+
+  @override
+  Future<bool> deleteFile(String relativePath) => inner.deleteFile(relativePath);
+
+  @override
+  Future<bool> exists(String relativePath) => inner.exists(relativePath);
+
+  @override
+  Future<int> fileSize(String relativePath) => inner.fileSize(relativePath);
+
+  @override
+  Future<String> importLocalFile(
+    String localSourcePath,
+    String targetRelativeDir,
+    String targetFileName, {
+    bool moveSource = true,
+    TransferProgressCallback? onProgress,
+  }) async {
+    final len = await File(localSourcePath).length();
+    onProgress?.call(len ~/ 2, len);
+    return inner.importLocalFile(
+      localSourcePath,
+      targetRelativeDir,
+      targetFileName,
+      moveSource: moveSource,
+      onProgress: onProgress,
+    );
+  }
+
+  @override
+  Future<List<FsEntry>> listFilesRecursive({String? underRelativeDir}) =>
+      inner.listFilesRecursive(underRelativeDir: underRelativeDir);
+
+  @override
+  Future<String> moveFile(
+    String fromRelativePath,
+    String toRelativeDir,
+    String toFileName,
+  ) => inner.moveFile(fromRelativePath, toRelativeDir, toFileName);
+
+  @override
+  Future<String?> readSidecarFile(String fileName) =>
+      inner.readSidecarFile(fileName);
+
+  @override
+  String? resolveDirectLocalPath(String relativePath) =>
+      inner.resolveDirectLocalPath(relativePath);
+
+  @override
+  Future<bool> writeSidecarFile(String fileName, String content) =>
+      inner.writeSidecarFile(fileName, content);
 }
 
 class _FakeAria2Server {

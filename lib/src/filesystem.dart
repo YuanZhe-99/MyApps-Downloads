@@ -7,6 +7,25 @@ import 'package:path/path.dart' as p;
 
 import 'layout.dart';
 
+/// Progress callback reporting `(transferredBytes, totalBytes)` during file import/export.
+typedef TransferProgressCallback =
+    void Function(int transferredBytes, int totalBytes);
+
+/// Thrown when an in-flight file transfer is explicitly canceled by the caller.
+class TransferCanceledException implements Exception {
+  final String message;
+
+  /// Purpose: Signal clean user-initiated cancellation of an active file transfer.
+  /// Inputs: Optional diagnostic `message`.
+  /// Returns: `TransferCanceledException`.
+  /// Side effects: None.
+  /// Notes: Callers should clean up partial destination files when catching this.
+  const TransferCanceledException([this.message = 'Transfer canceled']);
+
+  @override
+  String toString() => message;
+}
+
 /// Metadata for one file discovered under a `DownloadFilesystem`.
 class FsEntry {
   final String relativePath;
@@ -49,15 +68,16 @@ abstract interface class DownloadFilesystem {
   Future<int> fileSize(String relativePath);
 
   /// Purpose: Import a local staging file into `targetRelativeDir/targetFileName`, resolving collisions safely.
-  /// Inputs: Local POSIX `localSourcePath`, `targetRelativeDir` (forward slashes), `targetFileName` and whether to delete the source after verified copy/move.
+  /// Inputs: Local POSIX `localSourcePath`, `targetRelativeDir` (forward slashes), `targetFileName`, whether to delete the source after verified copy/move, and optional `onProgress` callback.
   /// Returns: Final relative path (forward slashes) written inside the root.
   /// Side effects: Creates directories, moves or copies bytes, and optionally removes `localSourcePath`.
-  /// Notes: Same-volume POSIX moves are zero-copy renames; cross-volume or Android SAF performs stream copy + size verification.
+  /// Notes: Same-volume POSIX moves are zero-copy renames; cross-volume, Android SAF, and SMB stream bytes while reporting progress.
   Future<String> importLocalFile(
     String localSourcePath,
     String targetRelativeDir,
     String targetFileName, {
     bool moveSource = true,
+    TransferProgressCallback? onProgress,
   });
 
   /// Purpose: Move an existing file inside this root to a new organized relative location.
@@ -72,11 +92,15 @@ abstract interface class DownloadFilesystem {
   );
 
   /// Purpose: Export a managed file to a local POSIX destination file path.
-  /// Inputs: Source `relativePath` and destination POSIX file path.
+  /// Inputs: Source `relativePath`, destination POSIX file path, and optional `onProgress` callback.
   /// Returns: Completion.
   /// Side effects: Writes a copy to `destinationLocalPath`.
   /// Notes: Leaves the original managed file untouched.
-  Future<void> copyOut(String relativePath, String destinationLocalPath);
+  Future<void> copyOut(
+    String relativePath,
+    String destinationLocalPath, {
+    TransferProgressCallback? onProgress,
+  });
 
   /// Purpose: Delete a managed file inside this root.
   /// Inputs: Forward-slash `relativePath`.
@@ -240,17 +264,59 @@ class LocalDirectoryFilesystem implements DownloadFilesystem {
     return names;
   }
 
+  /// Purpose: Stream-copy a local file in 256 KB chunks while reporting throttled byte progress.
+  /// Inputs: `source`, `dest`, expected byte length, and optional `onProgress`.
+  /// Returns: Total bytes copied.
+  /// Side effects: Writes `dest` sequentially and flushes before closing.
+  /// Notes: Propagates exceptions (including `TransferCanceledException`) after closing handles cleanly.
+  Future<int> _streamCopyWithProgress(
+    File source,
+    File dest,
+    int expectedLen,
+    TransferProgressCallback? onProgress,
+  ) async {
+    final rafIn = await source.open(mode: FileMode.read);
+    final rafOut = await dest.open(mode: FileMode.write);
+    var copied = 0;
+    try {
+      const chunkSize = 256 * 1024;
+      final sw = Stopwatch()..start();
+      var lastEmitMs = -1000;
+      onProgress?.call(0, expectedLen);
+      while (true) {
+        final chunk = await rafIn.read(chunkSize);
+        if (chunk.isEmpty) break;
+        await rafOut.writeFrom(chunk);
+        copied += chunk.length;
+        if (onProgress != null) {
+          final nowMs = sw.elapsedMilliseconds;
+          if (nowMs - lastEmitMs >= 100 || copied >= expectedLen) {
+            lastEmitMs = nowMs;
+            onProgress(copied, expectedLen);
+          }
+        }
+      }
+      await rafOut.flush();
+      return copied;
+    } finally {
+      await rafIn.close();
+      await rafOut.close();
+    }
+  }
+
   @override
   Future<String> importLocalFile(
     String localSourcePath,
     String targetRelativeDir,
     String targetFileName, {
     bool moveSource = true,
+    TransferProgressCallback? onProgress,
   }) async {
     final source = File(localSourcePath);
     if (!await source.exists()) {
       throw FileSystemException('Source file does not exist', localSourcePath);
     }
+    final expectedLen = await source.length();
     final targetDir = _resolveSafeDir(targetRelativeDir);
     final existing = await _existingNames(targetDir);
     final safeName = resolveUniqueFileName(
@@ -262,13 +328,18 @@ class LocalDirectoryFilesystem implements DownloadFilesystem {
     if (moveSource) {
       try {
         await source.rename(destFile.path);
+        onProgress?.call(expectedLen, expectedLen);
       } on FileSystemException {
-        // Cross-device move fallback: atomic copy to temp, verify size, rename, then remove source.
-        final expectedLen = await source.length();
+        // Cross-device move fallback (including Windows UNC / macOS NetFS SMB shares):
+        // stream-copy to temp with progress, verify size, rename, then remove source.
         final tmp = File('${destFile.path}.importing');
         try {
-          await source.copy(tmp.path);
-          final copiedLen = await tmp.length();
+          final copiedLen = await _streamCopyWithProgress(
+            source,
+            tmp,
+            expectedLen,
+            onProgress,
+          );
           if (copiedLen != expectedLen) {
             throw FileSystemException(
               'Copied size mismatch ($copiedLen != $expectedLen)',
@@ -279,7 +350,9 @@ class LocalDirectoryFilesystem implements DownloadFilesystem {
           await source.delete();
         } catch (_) {
           if (await tmp.exists()) {
-            await tmp.delete();
+            try {
+              await tmp.delete();
+            } catch (_) {}
           }
           rethrow;
         }
@@ -287,10 +360,25 @@ class LocalDirectoryFilesystem implements DownloadFilesystem {
     } else {
       final tmp = File('${destFile.path}.importing');
       try {
-        await source.copy(tmp.path);
+        final copiedLen = await _streamCopyWithProgress(
+          source,
+          tmp,
+          expectedLen,
+          onProgress,
+        );
+        if (copiedLen != expectedLen) {
+          throw FileSystemException(
+            'Copied size mismatch ($copiedLen != $expectedLen)',
+            destFile.path,
+          );
+        }
         await tmp.rename(destFile.path);
       } catch (_) {
-        if (await tmp.exists()) await tmp.delete();
+        if (await tmp.exists()) {
+          try {
+            await tmp.delete();
+          } catch (_) {}
+        }
         rethrow;
       }
     }
@@ -331,11 +419,29 @@ class LocalDirectoryFilesystem implements DownloadFilesystem {
   }
 
   @override
-  Future<void> copyOut(String relativePath, String destinationLocalPath) async {
+  Future<void> copyOut(
+    String relativePath,
+    String destinationLocalPath, {
+    TransferProgressCallback? onProgress,
+  }) async {
     final source = _resolveSafeFile(relativePath);
     final dest = File(destinationLocalPath);
     await dest.parent.create(recursive: true);
-    await source.copy(dest.path);
+    if (onProgress == null) {
+      await source.copy(dest.path);
+      return;
+    }
+    final expectedLen = await source.length();
+    try {
+      await _streamCopyWithProgress(source, dest, expectedLen, onProgress);
+    } catch (_) {
+      if (await dest.exists()) {
+        try {
+          await dest.delete();
+        } catch (_) {}
+      }
+      rethrow;
+    }
   }
 
   @override

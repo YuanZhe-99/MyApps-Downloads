@@ -259,6 +259,11 @@ class DownloadTask {
   final int completedBytes;
   final int downloadSpeedBytes;
   final int uploadSpeedBytes;
+  final int transferTotalBytes;
+  final int transferCompletedBytes;
+  final int transferSpeedBytes;
+  final String? targetLibraryId;
+  final String? targetLibraryName;
   final int peers;
   final int seeders;
   final String? stagingDir;
@@ -268,8 +273,8 @@ class DownloadTask {
   final DateTime updatedAt;
   final DateTime? completedAt;
 
-  /// Purpose: Represent one managed download task with live metrics and finalized output files.
-  /// Inputs: Stable task `id`, target `uri`, `kind`, `title`, status, byte counters and timestamps.
+  /// Purpose: Represent one managed download task with live download/transfer metrics and finalized output files.
+  /// Inputs: Stable task `id`, target `uri`, `kind`, `title`, status, byte counters, transfer progress, target library metadata, and timestamps.
   /// Returns: Immutable `DownloadTask`.
   /// Side effects: None.
   /// Notes: All timestamps are stored in UTC.
@@ -287,6 +292,11 @@ class DownloadTask {
     this.completedBytes = 0,
     this.downloadSpeedBytes = 0,
     this.uploadSpeedBytes = 0,
+    this.transferTotalBytes = 0,
+    this.transferCompletedBytes = 0,
+    this.transferSpeedBytes = 0,
+    this.targetLibraryId,
+    this.targetLibraryName,
     this.peers = 0,
     this.seeders = 0,
     this.stagingDir,
@@ -310,8 +320,15 @@ class DownloadTask {
       status == DownloadTaskStatus.canceled;
 
   /// Progress fraction in `0.0..1.0`, or null when total size is still unknown.
+  ///
+  /// While `status == DownloadTaskStatus.organizing`, reports live staging-to-library
+  /// transfer progress (`transferCompletedBytes / transferTotalBytes`) instead of a frozen `1.0`.
   double? get progress {
     if (status == DownloadTaskStatus.completed) return 1.0;
+    if (status == DownloadTaskStatus.organizing) {
+      if (transferTotalBytes <= 0) return null;
+      return (transferCompletedBytes / transferTotalBytes).clamp(0.0, 1.0);
+    }
     if (totalBytes <= 0) return null;
     return (completedBytes / totalBytes).clamp(0.0, 1.0);
   }
@@ -340,6 +357,11 @@ class DownloadTask {
     int? completedBytes,
     int? downloadSpeedBytes,
     int? uploadSpeedBytes,
+    int? transferTotalBytes,
+    int? transferCompletedBytes,
+    int? transferSpeedBytes,
+    String? targetLibraryId,
+    String? targetLibraryName,
     int? peers,
     int? seeders,
     String? stagingDir,
@@ -364,6 +386,12 @@ class DownloadTask {
     completedBytes: completedBytes ?? this.completedBytes,
     downloadSpeedBytes: downloadSpeedBytes ?? this.downloadSpeedBytes,
     uploadSpeedBytes: uploadSpeedBytes ?? this.uploadSpeedBytes,
+    transferTotalBytes: transferTotalBytes ?? this.transferTotalBytes,
+    transferCompletedBytes:
+        transferCompletedBytes ?? this.transferCompletedBytes,
+    transferSpeedBytes: transferSpeedBytes ?? this.transferSpeedBytes,
+    targetLibraryId: targetLibraryId ?? this.targetLibraryId,
+    targetLibraryName: targetLibraryName ?? this.targetLibraryName,
     peers: peers ?? this.peers,
     seeders: seeders ?? this.seeders,
     stagingDir: clearStagingDir ? null : (stagingDir ?? this.stagingDir),
@@ -391,6 +419,9 @@ class DownloadTask {
     'status': status.name,
     'totalBytes': totalBytes,
     'completedBytes': completedBytes,
+    if (targetLibraryId != null) 'targetLibraryId': targetLibraryId,
+    if (targetLibraryName != null && targetLibraryName!.isNotEmpty)
+      'targetLibraryName': targetLibraryName,
     if (stagingDir != null) 'stagingDir': stagingDir,
     if (error != null) 'error': error,
     if (outputs.isNotEmpty) 'outputs': [for (final o in outputs) o.toJson()],
@@ -443,6 +474,8 @@ class DownloadTask {
       status: status,
       totalBytes: (raw['totalBytes'] as num?)?.toInt() ?? 0,
       completedBytes: (raw['completedBytes'] as num?)?.toInt() ?? 0,
+      targetLibraryId: raw['targetLibraryId'] as String?,
+      targetLibraryName: raw['targetLibraryName'] as String?,
       stagingDir: raw['stagingDir'] as String?,
       error: raw['error'] as String?,
       outputs: outputs,
@@ -468,9 +501,12 @@ class LocalLibraryEntry {
   final String? taskId;
   final String? releaseKey;
   final DateTime addedAt;
+  final int? lastPositionMs;
+  final int? durationMs;
+  final DateTime? lastPlayedAt;
 
   /// Purpose: Index one playable video file belonging to a specific local or SMB media library.
-  /// Inputs: Entry `id`, `libraryId`, `libraryName`, optional `animeId`, `animeTitle`, optional `episode`, `media`, `origin`, `managedCopy` flag and `addedAt`.
+  /// Inputs: Entry `id`, `libraryId`, `libraryName`, optional `animeId`, `animeTitle`, optional `episode`, `media`, `origin`, `managedCopy` flag, `addedAt`, and optional portable playback resume metadata (`lastPositionMs`, `durationMs`, `lastPlayedAt`).
   /// Returns: Immutable `LocalLibraryEntry`.
   /// Side effects: None.
   /// Notes: Stored in each library's portable `.myanime_index.json` and local mirror cache; never synced via WebDAV.
@@ -488,10 +524,20 @@ class LocalLibraryEntry {
     this.taskId,
     this.releaseKey,
     required this.addedAt,
+    this.lastPositionMs,
+    this.durationMs,
+    this.lastPlayedAt,
   });
 
+  /// Whether this entry carries a valid portable playback resume point inside `.myanime_index.json`.
+  bool get hasPlaybackProgress =>
+      lastPositionMs != null &&
+      durationMs != null &&
+      lastPositionMs! > 0 &&
+      durationMs! > 0;
+
   /// Purpose: Return an updated copy of this library entry.
-  /// Inputs: Optional overrides for library tag, anime pairing, episode, media or subtitles.
+  /// Inputs: Optional overrides for library tag, anime pairing, episode, media, subtitles, or portable playback progress.
   /// Returns: Updated `LocalLibraryEntry`.
   /// Side effects: None.
   /// Notes: Preserves origin and creation timestamp.
@@ -506,6 +552,10 @@ class LocalLibraryEntry {
     LocalMediaFile? media,
     LocalMediaOrigin? origin,
     bool? managedCopy,
+    int? lastPositionMs,
+    int? durationMs,
+    DateTime? lastPlayedAt,
+    bool clearPlaybackProgress = false,
   }) => LocalLibraryEntry(
     id: id,
     libraryId: libraryId ?? this.libraryId,
@@ -520,6 +570,13 @@ class LocalLibraryEntry {
     taskId: taskId,
     releaseKey: releaseKey,
     addedAt: addedAt,
+    lastPositionMs: clearPlaybackProgress
+        ? null
+        : (lastPositionMs ?? this.lastPositionMs),
+    durationMs: clearPlaybackProgress ? null : (durationMs ?? this.durationMs),
+    lastPlayedAt: clearPlaybackProgress
+        ? null
+        : (lastPlayedAt ?? this.lastPlayedAt),
   );
 
   /// Purpose: Serialize this library index entry to JSON.
@@ -541,6 +598,12 @@ class LocalLibraryEntry {
     if (taskId != null) 'taskId': taskId,
     if (releaseKey != null) 'releaseKey': releaseKey,
     'addedAt': addedAt.toUtc().toIso8601String(),
+    if (lastPositionMs != null && durationMs != null && durationMs! > 0) ...{
+      'lastPositionMs': lastPositionMs,
+      'durationMs': durationMs,
+      if (lastPlayedAt != null)
+        'lastPlayedAt': lastPlayedAt!.toUtc().toIso8601String(),
+    },
   };
 
   /// Purpose: Parse a `LocalLibraryEntry` from JSON.
@@ -563,6 +626,9 @@ class LocalLibraryEntry {
     );
     final parsedLibId = raw['libraryId'] as String?;
     final parsedLibName = raw['libraryName'] as String?;
+    final posMs = (raw['lastPositionMs'] as num?)?.toInt();
+    final durMs = (raw['durationMs'] as num?)?.toInt();
+    final validProg = posMs != null && durMs != null && posMs >= 0 && durMs > 0;
     return LocalLibraryEntry(
       id: id,
       libraryId: (parsedLibId != null && parsedLibId.isNotEmpty)
@@ -583,6 +649,11 @@ class LocalLibraryEntry {
       addedAt:
           DateTime.tryParse('${raw['addedAt'] ?? ''}')?.toUtc() ??
           DateTime.now().toUtc(),
+      lastPositionMs: validProg ? posMs : null,
+      durationMs: validProg ? durMs : null,
+      lastPlayedAt: validProg
+          ? DateTime.tryParse('${raw['lastPlayedAt'] ?? ''}')?.toUtc()
+          : null,
     );
   }
 }
