@@ -209,11 +209,11 @@ final _enSeasonRe = RegExp(
 );
 final _sxxExxRe = RegExp(r'\bS(\d{1,2})E(\d{1,4})\b', caseSensitive: false);
 final _epExplicitRe = RegExp(
-  r'(?:\bEP?\s*|第\s*)(\d{1,4})(?:v\d+)?(?=\s|[\]】話话集._\-]|$)',
+  r'(?:\bEP?\s*|第\s*)(\d{1,4})(?:v\d+)?(?=\s|[\]】］話话集._\-]|$)',
   caseSensitive: false,
 );
 final _epBracketDashRe = RegExp(
-  r'(?:[\[【]\s*|\s[-_]\s+)(\d{1,4})(?:v\d+)?(?:END|完)?(?=\s|[\]】._\-]|$)',
+  r'(?:[\[【［]\s*|\s[-_]\s+)(\d{1,4})(?:v\d+)?(?:END|完)?(?=\s|[\]】］._\-]|$)',
   caseSensitive: false,
 );
 final _bareNumberRe = RegExp(r'^E?(\d{1,4})(?:v\d+)?$', caseSensitive: false);
@@ -221,9 +221,9 @@ final _noiseTokenRe = RegExp(
   r'\b(?:2160P|1080P|720P|480P|4K|8BIT|10BIT|HEVC|AVC|AV1|AAC|FLAC|AC3|DTS|WEBRIP|WEB-DL|BDRIP|BLURAY|BD|TV|HDR|DV|X264|X265|H264|H265|H\.264|H\.265|MA10P|HI10P|CHS|CHT|BIG5|GB|JPSC|JPTC|MULTI|DUAL|SUB|RAW|FIN|END|MP4|MKV)\b',
   caseSensitive: false,
 );
-final _crcHexRe = RegExp(r'[\[【(][0-9A-Fa-f]{8}[\]】)]');
-final _leadingGroupRe = RegExp(r'^(?:[\[【][^\]】]{1,36}[\]】]\s*)+');
-final _bracketBlockRe = RegExp(r'[\[【(][^\]】)]*[\]】)]');
+final _crcHexRe = RegExp(r'[\[【［(][0-9A-Fa-f]{8}[\]】］)]');
+final _leadingGroupRe = RegExp(r'^(?:[\[【［〖〔][^\]】］〗〕]{1,36}[\]】］〗〕]\s*)+');
+final _bracketBlockRe = RegExp(r'[\[【［〖〔(][^\]】］〗〕)]*[\]】］〗〕)]');
 final _yearTokenRe = RegExp(r'\b(?:19\d{2}|20\d{2})\b');
 final _punctRe = RegExp(r'[^\p{L}\p{N}]+', unicode: true);
 

@@ -704,6 +704,34 @@ class DownloadManager {
     _syncPollTimer();
   }
 
+  /// Purpose: Remove all completed tasks from the queue list in one batch without deleting any media files or library entries.
+  /// Inputs: None.
+  /// Returns: Number of completed task records cleared.
+  /// Side effects: Clears residual aria2 results for completed GIDs, persists `downloads_state.json`, and emits state update.
+  /// Notes: Preserves queued, downloading, paused, organizing, failed, and canceled tasks untouched.
+  Future<int> clearCompletedTasks() async {
+    final completed = _tasks
+        .where((t) => t.status == DownloadTaskStatus.completed)
+        .toList();
+    if (completed.isEmpty) return 0;
+
+    if (_aria2 != null) {
+      for (final task in completed) {
+        if (task.gid != null) {
+          try {
+            await _aria2!.removeDownloadResult(task.gid!);
+          } catch (_) {}
+        }
+      }
+    }
+
+    _tasks.removeWhere((t) => t.status == DownloadTaskStatus.completed);
+    await _persist();
+    _emit();
+    _syncPollTimer();
+    return completed.length;
+  }
+
   /// Purpose: Execute one aria2 status poll cycle immediately.
   /// Inputs: None.
   /// Returns: Completion.

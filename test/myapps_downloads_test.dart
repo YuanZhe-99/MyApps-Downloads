@@ -1000,6 +1000,26 @@ void main() {
         );
         expect(copyProgress, isNotEmpty);
         expect(copyProgress.last, payload.length);
+
+        // Enqueue a second still-active task, then verify `clearCompletedTasks()`
+        // clears only completed tasks without touching active tasks or library media files.
+        final activeTask = await manager.enqueue(
+          const DownloadEnqueueRequest(
+            uri: 'magnet:?xt=urn:btih:dddddddddddddddddddddddddddddddddddddddd',
+            kind: DownloadTargetKind.magnet,
+            title: '[Sub] Show - 10',
+          ),
+        );
+        expect(manager.snapshot.tasks.length, 2);
+        final cleared = await manager.clearCompletedTasks();
+        expect(cleared, 1);
+        expect(manager.snapshot.tasks.map((t) => t.id).toList(), [
+          activeTask.id,
+        ]);
+        // Library entry and backing file remain completely untouched.
+        expect(hub.allEntries().length, 1);
+        expect(await smbFs.exists(smbEntry.media.relativePath), isTrue);
+        expect(await manager.clearCompletedTasks(), 0);
       },
     );
   });
