@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:myapps_downloads/myapps_downloads.dart';
 import 'package:path/path.dart' as p;
+import 'package:sqlite3/sqlite3.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -805,9 +807,30 @@ void main() {
           moveFiles: true,
         );
 
-        // Verify portable `.myanime_index.json` lives inside the NAS root itself!
-        final nasIndexFile = File(p.join(smbRoot.path, libraryIndexFileName));
+        // Verify portable `.myanime_index.db` (real SQLite 3) lives inside the NAS root itself!
+        final nasIndexFile = File(p.join(smbRoot.path, libraryIndexDbFileName));
         expect(await nasIndexFile.exists(), isTrue);
+        expect(
+          LibraryIndexDb.isSqliteHeader(await nasIndexFile.readAsBytes()),
+          isTrue,
+        );
+        final inspectDb = sqlite3.open(nasIndexFile.path, mode: OpenMode.readOnly);
+        try {
+          expect(
+            inspectDb.select('SELECT COUNT(*) AS c FROM media_entries').single['c'],
+            1,
+          );
+          expect(
+            inspectDb.select('SELECT COUNT(*) AS c FROM media_subtitles').single['c'],
+            1,
+          );
+          expect(
+            inspectDb.select('PRAGMA user_version').single.values.first,
+            libraryIndexSchemaVersion,
+          );
+        } finally {
+          inspectDb.close();
+        }
 
         // Aggregated O(1) query returns local ep1 first, then NAS ep2.
         final allFrieren = hubA.entriesForAnime('frieren');
@@ -1022,6 +1045,156 @@ void main() {
         expect(await manager.clearCompletedTasks(), 0);
       },
     );
+
+    test(
+      'auto-migrates legacy .myanime_index.json and local mirror JSON into real SQLite .db on writable, read-only, and mixed-device libraries',
+      () async {
+        final tmp = await Directory.systemTemp.createTemp('myapps_dl_mig_');
+        addTearDown(() => tmp.delete(recursive: true));
+
+        final libRoot = Directory(p.join(tmp.path, 'writable_lib'))
+          ..createSync(recursive: true);
+        final roRoot = Directory(p.join(tmp.path, 'readonly_lib'))
+          ..createSync(recursive: true);
+        final cacheDir = Directory(p.join(tmp.path, 'cache'))
+          ..createSync(recursive: true);
+
+        final legacyEntry = LocalLibraryEntry(
+          id: 'legacy_1',
+          libraryId: 'local_1',
+          libraryName: 'Local',
+          animeId: 'frieren',
+          animeTitle: '葬送的芙莉莲',
+          episode: 4,
+          media: const LocalMediaFile(
+            relativePath: '2026/Q1/葬送的芙莉莲/E04/ep04.mkv',
+            fileName: 'ep04.mkv',
+            sizeBytes: 512000,
+            episode: 4,
+            subtitles: [
+              LocalSubtitleFile(
+                relativePath: '2026/Q1/葬送的芙莉莲/E04/ep04.sc.ass',
+                fileName: 'ep04.sc.ass',
+                language: 'zh-Hans',
+                label: '简体中文 (ASS)',
+                sizeBytes: 32000,
+              ),
+            ],
+          ),
+          origin: LocalMediaOrigin.downloaded,
+          managedCopy: true,
+          taskId: 't_old',
+          releaseKey: 'rk_4',
+          addedAt: DateTime.utc(2026, 3, 1, 12, 0),
+          lastPositionMs: 360000,
+          durationMs: 1440000,
+          lastPlayedAt: DateTime.utc(2026, 3, 2, 8, 30),
+        );
+
+        final legacyJsonPayload = jsonEncode({
+          'version': 1,
+          'libraryName': 'Local',
+          'updatedAt': '2026-03-02T08:30:00.000Z',
+          'entries': [legacyEntry.toJson()],
+          'fingerprints': {
+            '2026/q1/葬送的芙莉莲/e04/ep04.mkv': {
+              'sizeBytes': 512000,
+              'modifiedAtMs': 1772400000000,
+            },
+          },
+        });
+
+        // 1. Writable library has legacy `.myanime_index.json` + legacy local mirror `.json`.
+        final legacyRootJson = File(p.join(libRoot.path, libraryIndexFileName));
+        await legacyRootJson.writeAsString(legacyJsonPayload);
+        final legacyMirrorJson = LibraryIndexDb.legacyMirrorFileFor(
+          cacheDir,
+          'local_1',
+        );
+        await legacyMirrorJson.writeAsString(legacyJsonPayload);
+
+        final hub = MediaLibraryHub(mirrorCacheDir: cacheDir);
+        final mounted = await hub.mount(
+          profile: MediaLibraryProfile(
+            id: 'local_1',
+            name: 'Local',
+            kind: MediaLibraryKind.local,
+            localPath: libRoot.path,
+            updatedAt: DateTime.utc(2026, 3, 2),
+          ),
+          filesystem: LocalDirectoryFilesystem(libRoot),
+        );
+
+        // Migration converted root + mirror JSON to SQLite `.db` and cleaned up both legacy JSON files!
+        expect(mounted.indexDb.migratedFromLegacyJson, isTrue);
+        final rootDbFile = File(p.join(libRoot.path, libraryIndexDbFileName));
+        final mirrorDbFile = LibraryIndexDb.mirrorFileFor(cacheDir, 'local_1');
+        expect(await rootDbFile.exists(), isTrue);
+        expect(await mirrorDbFile.exists(), isTrue);
+        expect(await legacyRootJson.exists(), isFalse);
+        expect(await legacyMirrorJson.exists(), isFalse);
+        expect(
+          LibraryIndexDb.isSqliteHeader(await rootDbFile.readAsBytes()),
+          isTrue,
+        );
+
+        final restored = hub.entriesForEpisode('frieren', 4).single;
+        expect(restored.id, 'legacy_1');
+        expect(restored.releaseKey, 'rk_4');
+        expect(restored.media.subtitles.length, 1);
+        expect(restored.media.subtitles.single.language, 'zh-Hans');
+        expect(restored.lastPositionMs, 360000);
+        expect(restored.durationMs, 1440000);
+
+        // 2. Mixed-device rolling upgrade: older build writes a newer `.myanime_index.json`.
+        final newerEntry = legacyEntry.copyWith(
+          lastPositionMs: 720000,
+          lastPlayedAt: DateTime.utc(2026, 3, 5, 9, 0),
+        );
+        await legacyRootJson.writeAsString(
+          jsonEncode({
+            'version': 1,
+            'libraryName': 'Local',
+            'updatedAt': '2026-03-05T09:00:00.000Z',
+            'entries': [newerEntry.toJson()],
+            'fingerprints': {},
+          }),
+        );
+        await hub.refreshAllPortableIndexes();
+        expect(hub.entriesForEpisode('frieren', 4).single.lastPositionMs, 720000);
+        expect(await legacyRootJson.exists(), isFalse);
+
+        // 3. Corrupted remote `.myanime_index.db` falls back cleanly to local SQLite mirror.
+        await rootDbFile.writeAsString('not-a-valid-sqlite-database');
+        await hub.refreshAllPortableIndexes();
+        expect(hub.entriesForEpisode('frieren', 4).single.lastPositionMs, 720000);
+
+        // 4. Read-only library with legacy `.myanime_index.json`: migrates local mirror, never modifies root.
+        final roLegacyJson = File(p.join(roRoot.path, libraryIndexFileName));
+        await roLegacyJson.writeAsString(legacyJsonPayload);
+        await hub.mount(
+          profile: MediaLibraryProfile(
+            id: 'ro_nas',
+            name: 'RO NAS',
+            kind: MediaLibraryKind.smb,
+            smb: const SmbSourceConfig(host: '192.168.1.99', share: 'Archive'),
+            readOnly: true,
+            updatedAt: DateTime.utc(2026, 3, 2),
+          ),
+          filesystem: LocalDirectoryFilesystem(roRoot),
+        );
+        expect(hub.allEntries(libraryId: 'ro_nas').length, 1);
+        expect(await roLegacyJson.exists(), isTrue);
+        expect(
+          await File(p.join(roRoot.path, libraryIndexDbFileName)).exists(),
+          isFalse,
+        );
+        expect(
+          await LibraryIndexDb.mirrorFileFor(cacheDir, 'ro_nas').exists(),
+          isTrue,
+        );
+      },
+    );
   });
 }
 
@@ -1086,6 +1259,18 @@ class _ProgressTrackingFilesystem implements DownloadFilesystem {
   @override
   Future<bool> writeSidecarFile(String fileName, String content) =>
       inner.writeSidecarFile(fileName, content);
+
+  @override
+  Future<Uint8List?> readSidecarBytes(String fileName) =>
+      inner.readSidecarBytes(fileName);
+
+  @override
+  Future<bool> writeSidecarBytes(String fileName, Uint8List bytes) =>
+      inner.writeSidecarBytes(fileName, bytes);
+
+  @override
+  Future<bool> deleteSidecarFile(String fileName) =>
+      inner.deleteSidecarFile(fileName);
 }
 
 class _FakeAria2Server {

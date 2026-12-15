@@ -509,7 +509,7 @@ class LocalLibraryEntry {
   /// Inputs: Entry `id`, `libraryId`, `libraryName`, optional `animeId`, `animeTitle`, optional `episode`, `media`, `origin`, `managedCopy` flag, `addedAt`, and optional portable playback resume metadata (`lastPositionMs`, `durationMs`, `lastPlayedAt`).
   /// Returns: Immutable `LocalLibraryEntry`.
   /// Side effects: None.
-  /// Notes: Stored in each library's portable `.myanime_index.json` and local mirror cache; never synced via WebDAV.
+  /// Notes: Stored in each library's portable `.myanime_index.db` SQLite database and local mirror cache; never synced via WebDAV.
   const LocalLibraryEntry({
     required this.id,
     this.libraryId = 'local_default',
@@ -529,7 +529,7 @@ class LocalLibraryEntry {
     this.lastPlayedAt,
   });
 
-  /// Whether this entry carries a valid portable playback resume point inside `.myanime_index.json`.
+  /// Whether this entry carries a valid portable playback resume point inside `.myanime_index.db`.
   bool get hasPlaybackProgress =>
       lastPositionMs != null &&
       durationMs != null &&

@@ -1,5 +1,5 @@
 /// Multi-library hub coordinating local folders, Android SAF trees, and SMB shares,
-/// each carrying its own portable `.myanime_index.json` database.
+/// each carrying its own portable `.myanime_index.db` SQLite database (auto-migrating legacy `.myanime_index.json`).
 library;
 
 import 'dart:io';
@@ -73,7 +73,7 @@ class MediaLibraryHub {
   /// Inputs: Device-local `mirrorCacheDir` plus optional `idGenerator` and `clock`.
   /// Returns: `MediaLibraryHub`.
   /// Side effects: None until libraries are mounted.
-  /// Notes: Each mounted library persists its authoritative DB in `<LibraryRoot>/.myanime_index.json`.
+  /// Notes: Each mounted library persists its authoritative SQLite DB in `<LibraryRoot>/.myanime_index.db` (auto-migrating legacy `.myanime_index.json`).
   MediaLibraryHub({
     required this.mirrorCacheDir,
     String Function()? idGenerator,
@@ -95,10 +95,10 @@ class MediaLibraryHub {
   /// Look up a mounted library by id.
   MountedMediaLibrary? libraryById(String libraryId) => _libraries[libraryId];
 
-  /// Purpose: Mount (or remount) a media library and load its portable `.myanime_index.json` without scanning folders.
+  /// Purpose: Mount (or remount) a media library and load its portable `.myanime_index.db` without scanning folders.
   /// Inputs: `profile`, optional mounted `filesystem`, `online` flag and optional `statusMessage`.
   /// Returns: Mounted `MountedMediaLibrary`.
-  /// Side effects: Reads `.myanime_index.json` (1 file read) or falls back to local mirror cache.
+  /// Side effects: Reads `.myanime_index.db` (or auto-migrates legacy `.myanime_index.json`), falling back to local SQLite mirror cache.
   /// Notes: Zero directory traversal happens on mount.
   Future<MountedMediaLibrary> mount({
     required MediaLibraryProfile profile,
@@ -128,7 +128,7 @@ class MediaLibraryHub {
   /// Inputs: `libraryId`.
   /// Returns: None.
   /// Side effects: Removes the library from `_libraries`.
-  /// Notes: Leaves the portable `.myanime_index.json` untouched in the library root.
+  /// Notes: Leaves the portable `.myanime_index.db` untouched in the library root.
   void unmount(String libraryId) {
     _libraries.remove(libraryId);
   }
@@ -140,10 +140,10 @@ class MediaLibraryHub {
   /// Notes: None.
   void clear() => _libraries.clear();
 
-  /// Purpose: Reload `.myanime_index.json` for every enabled online library (fast 1-file sync per library).
+  /// Purpose: Reload `.myanime_index.db` for every enabled online library (fast 1-file sync per library).
   /// Inputs: None.
   /// Returns: Count of libraries refreshed from their portable sidecar DB.
-  /// Side effects: Reads `.myanime_index.json` from each online library root.
+  /// Side effects: Reads `.myanime_index.db` (or auto-migrates legacy `.myanime_index.json`) from each online library root.
   /// Notes: Picks up episodes organized by other devices sharing the same SMB share instantly.
   Future<int> refreshAllPortableIndexes() async {
     var refreshed = 0;
@@ -200,7 +200,7 @@ class MediaLibraryHub {
     return result;
   }
 
-  /// Purpose: Record a newly organized entry into `libraryId`'s portable DB and persist `.myanime_index.json`.
+  /// Purpose: Record a newly organized entry into `libraryId`'s portable SQLite DB and persist `.myanime_index.db`.
   /// Inputs: `libraryId`, `entry` and optional `fingerprint`.
   /// Returns: Completion.
   /// Side effects: Updates library's in-memory DB, mirror cache, and portable sidecar file.
@@ -231,7 +231,7 @@ class MediaLibraryHub {
       throw StateError('Library is offline or not mounted: $libraryId');
     }
 
-    // First pull any fresh `.myanime_index.json` written by another device!
+    // First pull any fresh `.myanime_index.db` (or migrate legacy `.myanime_index.json`) written by another device!
     await lib.indexDb.load(lib.filesystem);
 
     final liveFiles = await lib.filesystem!.listFilesRecursive();
@@ -287,7 +287,7 @@ class MediaLibraryHub {
   /// Purpose: Apply confirmed proposals inside one library (moving files when writable, or linking in place) and update its portable DB.
   /// Inputs: `libraryId`, confirmed `proposals`, `catalog` and `moveFiles` flag.
   /// Returns: Created/updated `LocalLibraryEntry` list.
-  /// Side effects: Moves files (unless `readOnly` or `!moveFiles`) and writes `<LibraryRoot>/.myanime_index.json` + local mirror cache.
+  /// Side effects: Moves files (unless `readOnly` or `!moveFiles`) and writes `<LibraryRoot>/.myanime_index.db` + local SQLite mirror cache.
   /// Notes: Read-only libraries automatically stay link-in-place without failing.
   Future<List<LocalLibraryEntry>> applyProposals({
     required String libraryId,
@@ -432,7 +432,7 @@ class MediaLibraryHub {
     return updated;
   }
 
-  /// Purpose: Update or clear portable playback resume metadata on one entry and persist its `.myanime_index.json`.
+  /// Purpose: Update or clear portable playback resume metadata on one entry and persist its `.myanime_index.db`.
   /// Inputs: `entry`, optional `positionMs`/`durationMs`/`playedAt`, or `clear = true` when finished.
   /// Returns: Updated `LocalLibraryEntry`, or null if the library/entry is not mounted.
   /// Side effects: Updates library's in-memory DB, mirror cache, and portable sidecar file (when online & writable).
@@ -466,7 +466,7 @@ class MediaLibraryHub {
   /// Purpose: Prune index entries whose backing files no longer exist in one or all online mounted libraries.
   /// Inputs: Optional `libraryId` filter.
   /// Returns: Total count of stale entries removed.
-  /// Side effects: Checks `filesystem.exists(...)` per entry and persists updated `.myanime_index.json` + mirror cache.
+  /// Side effects: Checks `filesystem.exists(...)` per entry and persists updated `.myanime_index.db` + SQLite mirror cache.
   /// Notes: Skips entries if `exists()` throws so transient network/SMB glitches never prune live entries.
   Future<int> pruneMissingEntries({String? libraryId}) async {
     var totalRemoved = 0;
@@ -499,7 +499,7 @@ class MediaLibraryHub {
   /// Purpose: Remove an entry from its library's portable DB and optionally delete its backing files.
   /// Inputs: `entry` and `deleteFiles` flag.
   /// Returns: `true` if removed.
-  /// Side effects: Deletes files when writable and requested; updates `.myanime_index.json` + mirror.
+  /// Side effects: Deletes files when writable and requested; updates `.myanime_index.db` + SQLite mirror.
   /// Notes: Never attempts file deletion on `readOnly` shares.
   Future<bool> deleteEntry(
     LocalLibraryEntry entry, {

@@ -1,7 +1,9 @@
 /// Storage filesystem abstraction supporting both POSIX directories and Android SAF trees.
 library;
 
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
@@ -116,19 +118,40 @@ abstract interface class DownloadFilesystem {
   /// Notes: Callers use this for zero-overhead local playback on desktop/app-private storage, and fall back to stream handles when null.
   String? resolveDirectLocalPath(String relativePath);
 
-  /// Purpose: Read a small UTF-8 sidecar metadata file (such as `.myanime_index.json`) stored in the library root.
+  /// Purpose: Read a small UTF-8 sidecar metadata file (such as legacy `.myanime_index.json`) stored in the library root.
   /// Inputs: Root-level filename (must not contain path separators or `..`).
   /// Returns: File contents or null when absent or unreadable.
   /// Side effects: Reads one file from the library root.
-  /// Notes: Enables portable per-library index databases that travel with SMB shares and drives.
+  /// Notes: Enables automatic migration from legacy JSON sidecar files.
   Future<String?> readSidecarFile(String fileName);
 
-  /// Purpose: Atomically write a small UTF-8 sidecar metadata file (such as `.myanime_index.json`) in the library root.
+  /// Purpose: Atomically write a small UTF-8 sidecar metadata file in the library root.
   /// Inputs: Root-level filename and UTF-8 `content`.
   /// Returns: `true` if written, `false` if the library is read-only or unavailable.
   /// Side effects: Writes/renames a hidden metadata file in the library root.
   /// Notes: Must never throw on read-only shares so read-only NAS libraries degrade gracefully to local mirror caches.
   Future<bool> writeSidecarFile(String fileName, String content);
+
+  /// Purpose: Read raw bytes of a root-level sidecar file (such as `.myanime_index.db`).
+  /// Inputs: Root-level filename (must not contain path separators or `..`).
+  /// Returns: File bytes or null when absent or unreadable.
+  /// Side effects: Reads one file from the library root.
+  /// Notes: Enables portable per-library SQLite databases across POSIX, Android SAF, and SMB libraries.
+  Future<Uint8List?> readSidecarBytes(String fileName);
+
+  /// Purpose: Atomically write raw bytes of a root-level sidecar file (such as `.myanime_index.db`).
+  /// Inputs: Root-level filename and binary `bytes`.
+  /// Returns: `true` if written, `false` if the library is read-only or unavailable.
+  /// Side effects: Writes/renames a hidden metadata file in the library root.
+  /// Notes: Must never throw on read-only shares so read-only NAS libraries degrade gracefully to local mirror caches.
+  Future<bool> writeSidecarBytes(String fileName, Uint8List bytes);
+
+  /// Purpose: Delete a root-level sidecar file (such as legacy `.myanime_index.json` after verified SQLite migration).
+  /// Inputs: Root-level filename (must not contain path separators or `..`).
+  /// Returns: `true` if deleted, `false` if absent, read-only, or unavailable.
+  /// Side effects: Removes the root-level file when writable.
+  /// Notes: Must never throw on read-only shares.
+  Future<bool> deleteSidecarFile(String fileName);
 }
 
 /// POSIX implementation of `DownloadFilesystem` backed by a normal host `Directory`.
@@ -501,30 +524,57 @@ class LocalDirectoryFilesystem implements DownloadFilesystem {
 
   @override
   Future<String?> readSidecarFile(String fileName) async {
+    final bytes = await readSidecarBytes(fileName);
+    if (bytes == null) return null;
     try {
-      final f = _resolveSidecarFile(fileName);
-      if (!await f.exists()) return null;
-      return await f.readAsString();
+      return utf8.decode(bytes);
     } catch (_) {
       return null;
     }
   }
 
   @override
-  Future<bool> writeSidecarFile(String fileName, String content) async {
+  Future<bool> writeSidecarFile(String fileName, String content) =>
+      writeSidecarBytes(fileName, Uint8List.fromList(utf8.encode(content)));
+
+  @override
+  Future<Uint8List?> readSidecarBytes(String fileName) async {
+    try {
+      final f = _resolveSidecarFile(fileName);
+      if (!await f.exists()) return null;
+      return await f.readAsBytes();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<bool> writeSidecarBytes(String fileName, Uint8List bytes) async {
     try {
       final f = _resolveSidecarFile(fileName);
       await f.parent.create(recursive: true);
       final tmp = File(
         '${f.path}.${DateTime.now().microsecondsSinceEpoch}.tmp',
       );
-      await tmp.writeAsString(content, flush: true);
+      await tmp.writeAsBytes(bytes, flush: true);
       try {
         await tmp.rename(f.path);
       } on FileSystemException {
         if (await f.exists()) await f.delete();
         await tmp.rename(f.path);
       }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> deleteSidecarFile(String fileName) async {
+    try {
+      final f = _resolveSidecarFile(fileName);
+      if (!await f.exists()) return false;
+      await f.delete();
       return true;
     } catch (_) {
       return false;
