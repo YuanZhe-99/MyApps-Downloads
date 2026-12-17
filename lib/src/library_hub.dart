@@ -2,9 +2,11 @@
 /// each carrying its own portable `.myanime_index.db` SQLite database (auto-migrating legacy `.myanime_index.json`).
 library;
 
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 import 'filesystem.dart';
@@ -99,17 +101,23 @@ class MediaLibraryHub {
   /// Inputs: `profile`, optional mounted `filesystem`, `online` flag and optional `statusMessage`.
   /// Returns: Mounted `MountedMediaLibrary`.
   /// Side effects: Reads `.myanime_index.db` (or auto-migrates legacy `.myanime_index.json`), falling back to local SQLite mirror cache.
-  /// Notes: Zero directory traversal happens on mount.
+  /// Notes: Scope the reusable primary profile to its effective folder, including permission fallbacks.
   Future<MountedMediaLibrary> mount({
     required MediaLibraryProfile profile,
     required DownloadFilesystem? filesystem,
     bool online = true,
     String? statusMessage,
   }) async {
+    final root = filesystem is LocalDirectoryFilesystem
+        ? p.normalize(filesystem.rootDir.absolute.path)
+        : profile.localPath;
+    final cacheId = profile.id == 'local_default' && root != null
+        ? '${profile.id}_${sha256.convert(utf8.encode(root))}'
+        : profile.id;
     final db = LibraryIndexDb(
       libraryId: profile.id,
       libraryName: profile.name,
-      localMirrorFile: LibraryIndexDb.mirrorFileFor(mirrorCacheDir, profile.id),
+      localMirrorFile: LibraryIndexDb.mirrorFileFor(mirrorCacheDir, cacheId),
       readOnly: profile.readOnly,
     );
     await db.load(online ? filesystem : null);
@@ -204,16 +212,22 @@ class MediaLibraryHub {
   /// Inputs: `libraryId`, `entry` and optional `fingerprint`.
   /// Returns: Completion.
   /// Side effects: Updates library's in-memory DB, mirror cache, and portable sidecar file.
-  /// Notes: Used when `DownloadManager` finishes organizing a download into a specific library.
+  /// Notes: Abort source cleanup if the destination disappeared or publication failed.
   Future<void> recordEntry(
     String libraryId,
     LocalLibraryEntry entry, {
     IndexedFileFingerprint? fingerprint,
   }) async {
     final lib = _libraries[libraryId];
-    if (lib == null) return;
+    if (lib == null || !lib.online || lib.profile.readOnly) {
+      throw StateError('Destination library unavailable: $libraryId');
+    }
     lib.indexDb.upsert(entry, fingerprint: fingerprint);
-    await lib.indexDb.save(lib.filesystem);
+    if (!await lib.indexDb.save(lib.filesystem) ||
+        !identical(lib, _libraries[libraryId]) ||
+        lib.indexDb.byPath(entry.media.relativePath)?.id != entry.id) {
+      throw StateError('Library index was not saved. Check access and retry.');
+    }
   }
 
   /// Purpose: Run an incremental scan on one mounted library, skipping unchanged already-indexed files.
@@ -405,7 +419,7 @@ class MediaLibraryHub {
   /// Purpose: Refresh sidecar subtitles for one entry right before playback.
   /// Inputs: `entry`.
   /// Returns: Updated `LocalLibraryEntry` (or original if library is offline).
-  /// Side effects: Lists entry's folder and updates portable DB when subtitles change.
+  /// Side effects: Lists siblings and publishes only changed subtitles, retaining current resume data.
   /// Notes: Works identically for local, Android SAF, and SMB libraries.
   Future<LocalLibraryEntry> refreshEntrySubtitles(
     LocalLibraryEntry entry,
@@ -424,9 +438,13 @@ class MediaLibraryHub {
       paths,
       sizesByRelativePath: sizes,
     );
-    final updated = entry.copyWith(
-      media: entry.media.copyWith(subtitles: subs),
-    );
+    final current = lib.indexDb.byId(entry.id);
+    if (current == null) return entry;
+    final media = current.media.copyWith(subtitles: subs);
+    if (jsonEncode(current.media.toJson()) == jsonEncode(media.toJson())) {
+      return current;
+    }
+    final updated = current.copyWith(media: media);
     lib.indexDb.upsert(updated);
     await lib.indexDb.save(lib.filesystem);
     return updated;

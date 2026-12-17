@@ -71,7 +71,7 @@ class HttpDownloadBackend {
   /// Inputs: Target `uri`, `stagingDir`, optional `suggestedFileName`, optional `headers` and `onProgress` callback.
   /// Returns: `HttpDownloadHandle` whose `done` future resolves to the completed staged `File`.
   /// Side effects: Performs HTTP GET (with `Range` when resuming), writes `.part` file, renames atomically on completion.
-  /// Notes: Validates `206 Partial Content` vs `200 OK` so non-range servers cleanly restart from byte 0.
+  /// Notes: Validate every partial range, use If-Range when possible and publish only complete media.
   HttpDownloadHandle start({
     required Uri uri,
     required Directory stagingDir,
@@ -97,102 +97,160 @@ class HttpDownloadBackend {
       final finalFile = File(p.join(stagingDir.path, finalName));
       final partFile = File('${finalFile.path}.part');
 
-      var existingBytes = 0;
-      if (await partFile.exists()) {
-        existingBytes = await partFile.length();
-      }
+      final validatorFile = File('${partFile.path}.validator.part');
+      int? expectedTotal;
+      var restarted = false;
+      while (true) {
+        if (paused) throw const HttpDownloadPausedException();
+        if (canceled) throw const HttpDownloadCanceledException();
+        var existingBytes = 0;
+        if (await partFile.exists()) {
+          existingBytes = await partFile.length();
+        }
 
-      final request = http.Request('GET', uri);
-      request.headers.addAll(headers);
-      if (existingBytes > 0) {
-        request.headers['Range'] = 'bytes=$existingBytes-';
-      }
+        final request = http.Request('GET', uri);
+        request.headers.addAll(headers);
+        request.headers['Accept-Encoding'] = 'identity';
+        String? validator;
+        if (existingBytes > 0) {
+          request.headers['Range'] = 'bytes=$existingBytes-';
+          if (await validatorFile.exists()) {
+            validator = await validatorFile.readAsString();
+            request.headers['If-Range'] = validator;
+          }
+        }
 
-      final response = await _client.send(request);
-      if (canceled) {
-        throw const HttpDownloadCanceledException();
-      }
-      if (paused) {
-        throw const HttpDownloadPausedException();
-      }
+        final response = await _client.send(request);
+        if (canceled) {
+          throw const HttpDownloadCanceledException();
+        }
+        if (paused) {
+          throw const HttpDownloadPausedException();
+        }
 
-      if (response.statusCode == 416 && await finalFile.exists()) {
-        completer.complete(finalFile);
+        if (response.statusCode == 416 && existingBytes > 0 && !restarted) {
+          await response.stream.listen(null).cancel();
+          await partFile.delete();
+          expectedTotal = null;
+          restarted = true;
+          continue;
+        }
+        if (response.statusCode != 200 && response.statusCode != 206) {
+          await response.stream.listen(null).cancel();
+          throw HttpException(
+            'HTTP ${response.statusCode} while downloading',
+            uri: uri,
+          );
+        }
+
+        final resuming = response.statusCode == 206 && existingBytes > 0;
+        var received = resuming ? existingBytes : 0;
+        final contentLen = response.contentLength ?? -1;
+        final tag = response.headers['etag'];
+        final fresh = tag != null && !tag.startsWith('W/')
+            ? tag
+            : response.headers['last-modified'];
+        var endExclusive = contentLen;
+        if (response.statusCode == 206) {
+          final range = RegExp(
+            r'^bytes (\d+)-(\d+)/(\d+)$',
+            caseSensitive: false,
+          ).firstMatch(response.headers['content-range'] ?? '');
+          final start = int.tryParse(range?[1] ?? '') ?? -1;
+          endExclusive = (int.tryParse(range?[2] ?? '') ?? -1) + 1;
+          final length = int.tryParse(range?[3] ?? '') ?? -1;
+          if (start != existingBytes ||
+              endExclusive <= start ||
+              endExclusive > length ||
+              (expectedTotal != null && expectedTotal != length) ||
+              (contentLen >= 0 && contentLen != endExclusive - start) ||
+              (validator != null && fresh != null && validator != fresh)) {
+            await response.stream.listen(null).cancel();
+            throw HttpException('Invalid or changed HTTP range', uri: uri);
+          }
+          expectedTotal = length;
+        } else {
+          expectedTotal = contentLen;
+          if (existingBytes > 0) await partFile.delete();
+        }
+        if (fresh != null) {
+          await validatorFile.writeAsString(fresh, flush: true);
+        } else if (!resuming && await validatorFile.exists()) {
+          await validatorFile.delete();
+        }
+        final totalBytes = expectedTotal > 0 ? expectedTotal : 0;
+
+        sink = partFile.openWrite(
+          mode: resuming ? FileMode.append : FileMode.write,
+        );
+
+        var lastTick = DateTime.now();
+        var bytesSinceTick = 0;
+        var lastSpeed = 0;
+
+        final streamDone = Completer<void>();
+        sub = response.stream.listen(
+          (chunk) {
+            if (paused || canceled) return;
+            sink?.add(chunk);
+            received += chunk.length;
+            bytesSinceTick += chunk.length;
+            final now = DateTime.now();
+            final elapsedMs = now.difference(lastTick).inMilliseconds;
+            if (elapsedMs >= 400) {
+              lastSpeed = ((bytesSinceTick * 1000) / elapsedMs).round();
+              bytesSinceTick = 0;
+              lastTick = now;
+              onProgress?.call((
+                completedBytes: received,
+                totalBytes: totalBytes,
+                speedBytesPerSec: lastSpeed,
+              ));
+            }
+          },
+          onError: (Object err, StackTrace st) {
+            if (!streamDone.isCompleted) streamDone.completeError(err, st);
+          },
+          onDone: () {
+            if (!streamDone.isCompleted) streamDone.complete();
+          },
+          cancelOnError: true,
+        );
+
+        await streamDone.future;
+        await sink?.flush();
+        await sink?.close();
+        sink = null;
+
+        if (canceled) {
+          if (await partFile.exists()) await partFile.delete();
+          throw const HttpDownloadCanceledException();
+        }
+        if (paused) {
+          throw const HttpDownloadPausedException();
+        }
+
+        if (received == 0 ||
+            (endExclusive >= 0 && received != endExclusive) ||
+            await partFile.length() != received) {
+          if (received > endExclusive && endExclusive >= 0) {
+            await partFile.delete();
+          }
+          throw HttpException('Incomplete HTTP response', uri: uri);
+        }
+        if (received < totalBytes) continue;
+        if (await validatorFile.exists()) await validatorFile.delete();
+        onProgress?.call((
+          completedBytes: received,
+          totalBytes: totalBytes > 0 ? totalBytes : received,
+          speedBytesPerSec: 0,
+        ));
+
+        if (await finalFile.exists()) await finalFile.delete();
+        await partFile.rename(finalFile.path);
+        if (!completer.isCompleted) completer.complete(finalFile);
         return;
       }
-      if (response.statusCode != 200 && response.statusCode != 206) {
-        throw HttpException(
-          'HTTP ${response.statusCode} while downloading',
-          uri: uri,
-        );
-      }
-
-      final resuming = response.statusCode == 206 && existingBytes > 0;
-      var received = resuming ? existingBytes : 0;
-      final contentLen = response.contentLength ?? -1;
-      final totalBytes = contentLen >= 0
-          ? (resuming ? existingBytes + contentLen : contentLen)
-          : 0;
-
-      sink = partFile.openWrite(
-        mode: resuming ? FileMode.append : FileMode.write,
-      );
-
-      var lastTick = DateTime.now();
-      var bytesSinceTick = 0;
-      var lastSpeed = 0;
-
-      final streamDone = Completer<void>();
-      sub = response.stream.listen(
-        (chunk) {
-          if (paused || canceled) return;
-          sink?.add(chunk);
-          received += chunk.length;
-          bytesSinceTick += chunk.length;
-          final now = DateTime.now();
-          final elapsedMs = now.difference(lastTick).inMilliseconds;
-          if (elapsedMs >= 400) {
-            lastSpeed = ((bytesSinceTick * 1000) / elapsedMs).round();
-            bytesSinceTick = 0;
-            lastTick = now;
-            onProgress?.call((
-              completedBytes: received,
-              totalBytes: totalBytes,
-              speedBytesPerSec: lastSpeed,
-            ));
-          }
-        },
-        onError: (Object err, StackTrace st) {
-          if (!streamDone.isCompleted) streamDone.completeError(err, st);
-        },
-        onDone: () {
-          if (!streamDone.isCompleted) streamDone.complete();
-        },
-        cancelOnError: true,
-      );
-
-      await streamDone.future;
-      await sink?.flush();
-      await sink?.close();
-      sink = null;
-
-      if (canceled) {
-        if (await partFile.exists()) await partFile.delete();
-        throw const HttpDownloadCanceledException();
-      }
-      if (paused) {
-        throw const HttpDownloadPausedException();
-      }
-
-      onProgress?.call((
-        completedBytes: received,
-        totalBytes: totalBytes > 0 ? totalBytes : received,
-        speedBytesPerSec: 0,
-      ));
-
-      if (await finalFile.exists()) await finalFile.delete();
-      await partFile.rename(finalFile.path);
-      if (!completer.isCompleted) completer.complete(finalFile);
     }
 
     run().catchError((Object err, StackTrace st) async {

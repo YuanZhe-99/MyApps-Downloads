@@ -154,8 +154,19 @@ abstract interface class DownloadFilesystem {
   Future<bool> deleteSidecarFile(String fileName);
 }
 
+const indexLockName = '.myanime_index.lock';
+
+abstract interface class IndexLockFilesystem implements DownloadFilesystem {
+  /// Purpose: Reserve exclusive index publication across devices.
+  /// Inputs: None.
+  /// Returns: Whether the lock was created.
+  /// Side effects: Creates a root sidecar.
+  /// Notes: The owner releases it via deleteSidecarFile.
+  Future<bool> tryLockIndex();
+}
+
 /// POSIX implementation of `DownloadFilesystem` backed by a normal host `Directory`.
-class LocalDirectoryFilesystem implements DownloadFilesystem {
+class LocalDirectoryFilesystem implements IndexLockFilesystem {
   final Directory rootDir;
 
   /// Purpose: Manage organized media files inside a regular host directory (Windows, macOS, or Android app-private storage).
@@ -164,6 +175,22 @@ class LocalDirectoryFilesystem implements DownloadFilesystem {
   /// Side effects: None until operations run.
   /// Notes: Enforces strict root containment against `..` traversal.
   const LocalDirectoryFilesystem(this.rootDir);
+
+  /// Purpose: Acquire an exclusive root lock using create-new semantics.
+  /// Inputs: None.
+  /// Returns: False on contention.
+  /// Side effects: Creates the lock file.
+  /// Notes: Never overwrite another writer's lock.
+  @override
+  Future<bool> tryLockIndex() async {
+    await rootDir.create(recursive: true);
+    try {
+      await _resolveSidecarFile(indexLockName).create(exclusive: true);
+      return true;
+    } on PathExistsException {
+      return false;
+    }
+  }
 
   /// Purpose: Normalize and validate a relative path so it never escapes `rootDir`.
   /// Inputs: Forward-slash relative path.
@@ -541,9 +568,8 @@ class LocalDirectoryFilesystem implements DownloadFilesystem {
   Future<Uint8List?> readSidecarBytes(String fileName) async {
     try {
       final f = _resolveSidecarFile(fileName);
-      if (!await f.exists()) return null;
       return await f.readAsBytes();
-    } catch (_) {
+    } on PathNotFoundException {
       return null;
     }
   }
@@ -557,12 +583,7 @@ class LocalDirectoryFilesystem implements DownloadFilesystem {
         '${f.path}.${DateTime.now().microsecondsSinceEpoch}.tmp',
       );
       await tmp.writeAsBytes(bytes, flush: true);
-      try {
-        await tmp.rename(f.path);
-      } on FileSystemException {
-        if (await f.exists()) await f.delete();
-        await tmp.rename(f.path);
-      }
+      await tmp.rename(f.path);
       return true;
     } catch (_) {
       return false;

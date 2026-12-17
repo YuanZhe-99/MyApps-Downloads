@@ -5,6 +5,7 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
@@ -109,6 +110,38 @@ class LibraryIndexDb {
   final Set<String> _removedEntryPaths = {};
   final Set<String> _dirtyFingerprintPaths = {};
   bool _syncedWithMirrorDb = false;
+  String? _uuid;
+  int _revision = 0;
+  bool _hadRoot = false;
+  Map<String, LocalLibraryEntry> _base = {};
+  static Future<void> _queue = Future.value();
+
+  /// Purpose: Serialize mirror operations, including remounts and SAF writes.
+  /// Inputs: An asynchronous database operation.
+  /// Returns: Its result or error.
+  /// Side effects: Advances the queue even after errors.
+  /// Notes: Cross-device exclusion requires the separate root lock.
+  Future<bool> _serialized(Future<bool> Function() action) {
+    final result = _queue.then((_) => action());
+    _queue = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  /// Purpose: Assign a persistent random UUID to a new or legacy library.
+  /// Inputs: None.
+  /// Returns: RFC 4122 version 4 UUID.
+  /// Side effects: Reads secure randomness.
+  /// Notes: Never derived from private folder paths.
+  static String _newUuid() {
+    final rng = Random.secure();
+    final bytes = List.generate(16, (_) => rng.nextInt(256));
+    bytes[6] = bytes[6] & 15 | 64;
+    bytes[8] = bytes[8] & 63 | 128;
+    return [
+      for (var i = 0; i < 16; i++)
+        '${const {4, 6, 8, 10}.contains(i) ? '-' : ''}${bytes[i].toRadixString(16).padLeft(2, '0')}',
+    ].join();
+  }
 
   bool _wroteToLibraryRoot = false;
   bool _migratedFromLegacyJson = false;
@@ -130,9 +163,7 @@ class LibraryIndexDb {
   static File? _defaultLegacyMirrorFor(File? mirror) {
     if (mirror == null) return null;
     if (mirror.path.toLowerCase().endsWith('.db')) {
-      return File(
-        '${mirror.path.substring(0, mirror.path.length - 3)}.json',
-      );
+      return File('${mirror.path.substring(0, mirror.path.length - 3)}.json');
     }
     return null;
   }
@@ -197,13 +228,22 @@ class LibraryIndexDb {
   /// Returns: `true` if loaded from the library's portable sidecar file, `false` if loaded from local mirror or empty.
   /// Side effects: Populates in-memory lookup maps, writes local SQLite mirror `.db`, migrates legacy `.json` → `.db`, and cleans up obsolete `.json` after verified `.db` persistence.
   /// Notes: Enables instant multi-device recognition of organized SMB/USB libraries in a single file read without folder scanning.
-  Future<bool> load(DownloadFilesystem? filesystem) async {
+  Future<bool> load(DownloadFilesystem? filesystem) =>
+      _serialized(() => _load(filesystem));
+
+  /// Purpose: Select a root snapshot or a compatible offline mirror.
+  /// Inputs: Optional mounted filesystem.
+  /// Returns: Whether the root supplied the snapshot.
+  /// Side effects: Refreshes local state and migrates legacy indexes.
+  /// Notes: An empty writable root must not inherit a previous disk's SQLite mirror.
+  Future<bool> _load(DownloadFilesystem? filesystem) async {
     _migratedFromLegacyJson = false;
 
     _Snapshot? remoteDbSnap;
     _Snapshot? remoteJsonSnap;
+    Uint8List? dbBytes;
     if (filesystem != null) {
-      final dbBytes = await filesystem.readSidecarBytes(libraryIndexDbFileName);
+      dbBytes = await filesystem.readSidecarBytes(libraryIndexDbFileName);
       if (dbBytes != null && dbBytes.isNotEmpty) {
         remoteDbSnap = await _parseSqliteBytes(dbBytes);
       }
@@ -237,16 +277,31 @@ class LibraryIndexDb {
     final _Snapshot? chosen;
     final bool loadedFromRoot;
     if (bestRemote != null &&
-        (bestMirror == null ||
+        (!readOnly ||
+            bestMirror == null ||
+            bestRemote.uuid != bestMirror.uuid ||
             !bestRemote.updatedAt.isBefore(bestMirror.updatedAt))) {
       chosen = bestRemote;
       loadedFromRoot = true;
     } else {
-      chosen = bestMirror;
+      chosen =
+          filesystem != null &&
+              !readOnly &&
+              remoteDbSnap == null &&
+              mirrorJsonSnap == null &&
+              dbBytes == null
+          ? null
+          : bestMirror;
       loadedFromRoot = false;
     }
 
     _applySnapshot(chosen);
+    _uuid = remoteDbSnap?.uuid ?? chosen?.uuid;
+    _revision = remoteDbSnap?.revision ?? chosen?.revision ?? 0;
+    if (chosen != null && !chosen.fromSqlite) _revision++;
+    _hadRoot = remoteDbSnap != null;
+    _base = Map.of(_byLowerPath);
+    if (chosen != null && !chosen.fromSqlite) _uuid ??= _newUuid();
 
     final hadLegacyRemoteJson = remoteJsonSnap != null;
     final hadLegacyMirrorJson = mirrorJsonSnap != null;
@@ -267,7 +322,10 @@ class LibraryIndexDb {
         materializedDbBytes = await _writeFullSqliteFile(mirror);
         _syncedWithMirrorDb = true;
       }
-    } else if (mirror != null && mirrorDbSnap != null && !loadedFromRoot) {
+    } else if (mirror != null &&
+        chosen != null &&
+        mirrorDbSnap != null &&
+        !loadedFromRoot) {
       _syncedWithMirrorDb = true;
     } else {
       _syncedWithMirrorDb = false;
@@ -287,17 +345,22 @@ class LibraryIndexDb {
         !readOnly &&
         filesystem != null &&
         chosen != null &&
-        (remoteDbSnap == null ||
-            (remoteJsonSnap != null &&
-                remoteJsonSnap.updatedAt.isAfter(remoteDbSnap.updatedAt)));
+        (!chosen.fromSqlite &&
+            (remoteDbSnap == null ||
+                (remoteJsonSnap != null &&
+                    remoteJsonSnap.updatedAt.isAfter(remoteDbSnap.updatedAt))));
 
     if (needsRemoteDbMigration) {
       final bytes =
           materializedDbBytes ?? await _materializeCurrentSqliteBytes();
-      final wrote = await filesystem.writeSidecarBytes(
-        libraryIndexDbFileName,
-        bytes,
-      );
+      final wrote = await _locked(filesystem, () async {
+        final current = await filesystem.readSidecarBytes(
+          libraryIndexDbFileName,
+        );
+        if (!_sameBytes(current, remoteDbSnap?.rawBytes)) return false;
+        return _publish(filesystem, bytes);
+      });
+      _hadRoot = _hadRoot || wrote;
       _wroteToLibraryRoot = wrote;
       if (wrote && hadLegacyRemoteJson) {
         await filesystem.deleteSidecarFile(libraryIndexFileName);
@@ -316,7 +379,10 @@ class LibraryIndexDb {
   }
 
   /// Pick the newer snapshot, preferring SQLite over legacy JSON when timestamps tie.
-  static _Snapshot? _pickNewerSnapshot(_Snapshot? sqliteSnap, _Snapshot? jsonSnap) {
+  static _Snapshot? _pickNewerSnapshot(
+    _Snapshot? sqliteSnap,
+    _Snapshot? jsonSnap,
+  ) {
     if (sqliteSnap == null) return jsonSnap;
     if (jsonSnap == null) return sqliteSnap;
     return jsonSnap.updatedAt.isAfter(sqliteSnap.updatedAt)
@@ -479,19 +545,148 @@ class LibraryIndexDb {
   /// Inputs: Mounted `filesystem` (optional when offline).
   /// Returns: `true` if written to the portable SQLite sidecar in the library root.
   /// Side effects: Runs an ACID SQLite transaction on local mirror `.db` and atomically writes `.myanime_index.db` to library root.
-  /// Notes: Read-only shares skip the root write silently while still updating the device SQLite mirror.
-  Future<bool> save(DownloadFilesystem? filesystem) async {
-    final bytes = await _commitToLocalSqliteAndReadBytes();
-    if (!readOnly && filesystem != null) {
-      _wroteToLibraryRoot = await filesystem.writeSidecarBytes(
-        libraryIndexDbFileName,
-        bytes,
-      );
-      return _wroteToLibraryRoot;
-    }
+  /// Notes: Publish only after reconciling the latest root under the writer lock.
+  Future<bool> save(DownloadFilesystem? filesystem) => _serialized(() async {
     _wroteToLibraryRoot = false;
+    if (readOnly || filesystem == null) {
+      await _commitToLocalSqliteAndReadBytes();
+      return false;
+    }
+    return _wroteToLibraryRoot = await _locked(filesystem, () async {
+      final bytes = await filesystem.readSidecarBytes(libraryIndexDbFileName);
+      final latest = bytes == null ? null : await _parseSqliteBytes(bytes);
+      if (latest == null && (bytes != null || _hadRoot)) return false;
+      if (latest != null) {
+        if (_hadRoot && _uuid != null && latest.uuid != _uuid) return false;
+        if (latest.revision != _revision ||
+            latest.uuid != _uuid ||
+            latest.uuid == null) {
+          _rebase(latest);
+        }
+        _uuid = latest.uuid;
+        _revision = latest.revision;
+      }
+      _uuid ??= _newUuid();
+      _revision++;
+      final committed = Map.of(_byLowerPath);
+      final output = await _commitToLocalSqliteAndReadBytes();
+      if (!await _publish(filesystem, output)) {
+        _revision--;
+        return false;
+      }
+      _base = committed;
+      _hadRoot = true;
+      return true;
+    });
+  });
+
+  /// Purpose: Apply local edits over a newer root without resurrecting deleted entries.
+  /// Inputs: Latest root snapshot.
+  /// Returns: None.
+  /// Side effects: Rebuilds the working set and forces a full mirror refresh.
+  /// Notes: Reject concurrent replacements at the same path.
+  void _rebase(_Snapshot latest) {
+    final remote = {
+      for (final e in latest.entries)
+        e.media.relativePath.replaceAll('\\', '/').toLowerCase(): e,
+    };
+    final fps = Map.of(latest.fingerprints);
+    for (final key in {..._base.keys, ..._byLowerPath.keys}) {
+      final old = _base[key];
+      final local = _byLowerPath[key];
+      final other = remote[key];
+      if (identical(old, local)) continue;
+      if (other == null && old != null && local?.id == old.id) continue;
+      if (other != null && other.id != old?.id && other.id != local?.id) {
+        throw StateError(
+          'Library entry changed on another device. Refresh and retry.',
+        );
+      }
+      if (local == null) {
+        remote.remove(key);
+        fps.remove(key);
+      } else {
+        var merged = local;
+        if (other != null && old != null && local.id == other.id) {
+          if (jsonEncode(local.media.toJson()) ==
+              jsonEncode(old.media.toJson())) {
+            merged = merged.copyWith(media: other.media);
+          }
+          if (local.lastPlayedAt == old.lastPlayedAt &&
+                  local.lastPositionMs == old.lastPositionMs ||
+              (local.lastPlayedAt != null &&
+                  other.lastPlayedAt?.isAfter(local.lastPlayedAt!) == true)) {
+            merged = merged.copyWith(
+              clearPlaybackProgress: other.lastPositionMs == null,
+              lastPositionMs: other.lastPositionMs,
+              durationMs: other.durationMs,
+              lastPlayedAt: other.lastPlayedAt,
+            );
+          }
+        }
+        remote[key] = merged;
+        if (_fingerprints[key] != null) fps[key] = _fingerprints[key]!;
+      }
+    }
+    _base = {
+      for (final e in latest.entries)
+        e.media.relativePath.replaceAll('\\', '/').toLowerCase(): e,
+    };
+    _byLowerPath
+      ..clear()
+      ..addAll(remote);
+    _fingerprints
+      ..clear()
+      ..addAll(fps);
+    _syncedWithMirrorDb = false;
+    _rebuildIndexes();
+  }
+
+  /// Purpose: Exclude competing writers for a bounded time.
+  /// Inputs: Root filesystem and critical section.
+  /// Returns: False if busy, otherwise the operation result.
+  /// Side effects: Creates and releases the shared lock.
+  /// Notes: SAF has only the process queue.
+  Future<bool> _locked(
+    DownloadFilesystem fs,
+    Future<bool> Function() action,
+  ) async {
+    if (fs is! IndexLockFilesystem) return action();
+    for (var attempt = 0; attempt < 20; attempt++) {
+      if (await fs.tryLockIndex()) {
+        try {
+          return await action();
+        } finally {
+          await fs.deleteSidecarFile(indexLockName);
+        }
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
     return false;
   }
+
+  /// Purpose: Compare portable snapshots exactly.
+  /// Inputs: Nullable byte buffers.
+  /// Returns: True for equal buffers or two absent files.
+  /// Side effects: None.
+  /// Notes: None.
+  static bool _sameBytes(Uint8List? a, Uint8List? b) {
+    if (a == null || b == null) return a == b;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  /// Purpose: Verify that a complete SQLite snapshot reached the destination.
+  /// Inputs: Mounted filesystem and committed bytes.
+  /// Returns: True after successful readback.
+  /// Side effects: Writes and reads the root database.
+  /// Notes: Caller owns the lock.
+  Future<bool> _publish(DownloadFilesystem fs, Uint8List bytes) async =>
+      await fs.writeSidecarBytes(libraryIndexDbFileName, bytes) &&
+      _sameBytes(bytes, await fs.readSidecarBytes(libraryIndexDbFileName));
 
   /// Purpose: Return whether `bytes` starts with the standard 16-byte SQLite 3 file header.
   /// Inputs: Raw byte buffer.
@@ -556,18 +751,14 @@ class LibraryIndexDb {
     );
     try {
       _buildSqliteDatabaseAt(tmp.path);
-      final bytes = await tmp.readAsBytes();
-      try {
-        await tmp.rename(target.path);
-      } on FileSystemException {
-        if (await target.exists()) await target.delete();
-        await tmp.rename(target.path);
-      }
       _dirtyEntryPaths.clear();
       _removedEntryPaths.clear();
       _dirtyFingerprintPaths.clear();
+      final bytes = await tmp.readAsBytes();
+      await tmp.rename(target.path);
       return bytes;
     } catch (_) {
+      _syncedWithMirrorDb = false;
       if (await tmp.exists()) {
         try {
           await tmp.delete();
@@ -674,6 +865,8 @@ class LibraryIndexDb {
       try {
         metaStmt.execute(['schemaVersion', '$libraryIndexSchemaVersion']);
         metaStmt.execute(['libraryName', libraryName]);
+        if (_uuid != null) metaStmt.execute(['uuid', _uuid]);
+        metaStmt.execute(['revision', '$_revision']);
         metaStmt.execute(['updatedAt', _updatedAt.toUtc().toIso8601String()]);
 
         final sortedKeys = _byLowerPath.keys.toList()..sort();
@@ -773,6 +966,8 @@ class LibraryIndexDb {
       try {
         metaStmt.execute(['schemaVersion', '$libraryIndexSchemaVersion']);
         metaStmt.execute(['libraryName', libraryName]);
+        if (_uuid != null) metaStmt.execute(['uuid', _uuid]);
+        metaStmt.execute(['revision', '$_revision']);
         metaStmt.execute(['updatedAt', _updatedAt.toUtc().toIso8601String()]);
 
         for (final removedKey in _removedEntryPaths) {
@@ -865,6 +1060,8 @@ class LibraryIndexDb {
       if (parsed == null) return null;
       return _Snapshot(
         updatedAt: parsed.updatedAt,
+        uuid: parsed.uuid,
+        revision: parsed.revision,
         entries: parsed.entries,
         fingerprints: parsed.fingerprints,
         fromSqlite: true,
@@ -990,6 +1187,8 @@ class LibraryIndexDb {
 
       return _Snapshot(
         updatedAt: updatedAt,
+        uuid: meta['uuid'],
+        revision: int.tryParse(meta['revision'] ?? '') ?? 0,
         entries: entries,
         fingerprints: fps,
         fromSqlite: true,
@@ -1089,12 +1288,7 @@ class LibraryIndexDb {
       '${target.path}.${DateTime.now().microsecondsSinceEpoch}.tmp',
     );
     await tmp.writeAsBytes(bytes, flush: true);
-    try {
-      await tmp.rename(target.path);
-    } on FileSystemException {
-      if (await target.exists()) await target.delete();
-      await tmp.rename(target.path);
-    }
+    await tmp.rename(target.path);
   }
 
   /// Purpose: Build a safe SQLite mirror cache file path inside `cacheDir` for `libraryId`.
@@ -1119,6 +1313,8 @@ class LibraryIndexDb {
 }
 
 class _Snapshot {
+  final String? uuid;
+  final int revision;
   final DateTime updatedAt;
   final List<LocalLibraryEntry> entries;
   final Map<String, IndexedFileFingerprint> fingerprints;
@@ -1126,6 +1322,8 @@ class _Snapshot {
   final Uint8List? rawBytes;
 
   const _Snapshot({
+    this.uuid,
+    this.revision = 0,
     required this.updatedAt,
     required this.entries,
     required this.fingerprints,
