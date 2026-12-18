@@ -354,6 +354,87 @@ class LocalDirectoryFilesystem implements IndexLockFilesystem {
     }
   }
 
+  /// Purpose: Delete leftover `.importing` temp files for `cleanName` left behind by an interrupted transfer.
+  /// Inputs: Target `Directory` and sanitized final filename `cleanName`.
+  /// Returns: Completion.
+  /// Side effects: Best-effort deletes `<cleanName>.importing` and `.<cleanName>.*.importing` (case-insensitive).
+  /// Notes: Swallows I/O errors so cleanup never masks the subsequent import or original failure.
+  Future<void> _cleanupStaleImportingFiles(
+    Directory targetDir,
+    String cleanName,
+  ) async {
+    try {
+      if (!await targetDir.exists()) return;
+      final lower = cleanName.toLowerCase();
+      final legacyName = '$lower.importing';
+      final dotPrefix = '.$lower.';
+      await for (final entity in targetDir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = p.basename(entity.path).toLowerCase();
+        if (name == legacyName ||
+            (name.startsWith(dotPrefix) && name.endsWith('.importing'))) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// Purpose: Copy `source` to a hidden temp file in `destFile`'s folder, verify written bytes, atomically rename, and verify final length.
+  /// Inputs: `source`, `destFile`, `expectedLen`, and optional `onProgress`.
+  /// Returns: Completion.
+  /// Side effects: Writes and renames a hidden `.importing` file; removes partial temp or mismatched destination on failure without touching `source`.
+  /// Notes: Wraps cleanup probes in try/catch so disconnected SMB mounts cannot mask the original exception.
+  Future<void> _copyAndVerifyInto(
+    File source,
+    File destFile,
+    int expectedLen,
+    TransferProgressCallback? onProgress,
+  ) async {
+    final safeName = p.basename(destFile.path);
+    final tmp = File(
+      p.join(
+        destFile.parent.path,
+        '.$safeName.${DateTime.now().microsecondsSinceEpoch}.importing',
+      ),
+    );
+    var renamed = false;
+    try {
+      final copiedLen = await _streamCopyWithProgress(
+        source,
+        tmp,
+        expectedLen,
+        onProgress,
+      );
+      if (copiedLen != expectedLen) {
+        throw FileSystemException(
+          'Copied size mismatch ($copiedLen != $expectedLen)',
+          destFile.path,
+        );
+      }
+      await tmp.rename(destFile.path);
+      renamed = true;
+      final actualLen = await destFile.length();
+      if (actualLen != expectedLen) {
+        throw FileSystemException(
+          'Destination size mismatch ($actualLen != $expectedLen)',
+          destFile.path,
+        );
+      }
+    } catch (_) {
+      try {
+        if (!renamed && await tmp.exists()) await tmp.delete();
+      } catch (_) {}
+      if (renamed) {
+        try {
+          if (await destFile.exists()) await destFile.delete();
+        } catch (_) {}
+      }
+      rethrow;
+    }
+  }
+
   @override
   Future<String> importLocalFile(
     String localSourcePath,
@@ -368,11 +449,10 @@ class LocalDirectoryFilesystem implements IndexLockFilesystem {
     }
     final expectedLen = await source.length();
     final targetDir = _resolveSafeDir(targetRelativeDir);
+    final cleanName = sanitizeFileName(targetFileName);
+    await _cleanupStaleImportingFiles(targetDir, cleanName);
     final existing = await _existingNames(targetDir);
-    final safeName = resolveUniqueFileName(
-      sanitizeFileName(targetFileName),
-      existing,
-    );
+    final safeName = resolveUniqueFileName(cleanName, existing);
     final destFile = File(p.join(targetDir.path, safeName));
 
     if (moveSource) {
@@ -381,56 +461,12 @@ class LocalDirectoryFilesystem implements IndexLockFilesystem {
         onProgress?.call(expectedLen, expectedLen);
       } on FileSystemException {
         // Cross-device move fallback (including Windows UNC / macOS NetFS SMB shares):
-        // stream-copy to temp with progress, verify size, rename, then remove source.
-        final tmp = File('${destFile.path}.importing');
-        try {
-          final copiedLen = await _streamCopyWithProgress(
-            source,
-            tmp,
-            expectedLen,
-            onProgress,
-          );
-          if (copiedLen != expectedLen) {
-            throw FileSystemException(
-              'Copied size mismatch ($copiedLen != $expectedLen)',
-              destFile.path,
-            );
-          }
-          await tmp.rename(destFile.path);
-          await source.delete();
-        } catch (_) {
-          if (await tmp.exists()) {
-            try {
-              await tmp.delete();
-            } catch (_) {}
-          }
-          rethrow;
-        }
+        // stream-copy to hidden temp with progress, verify size, rename, re-verify, then remove source.
+        await _copyAndVerifyInto(source, destFile, expectedLen, onProgress);
+        await source.delete();
       }
     } else {
-      final tmp = File('${destFile.path}.importing');
-      try {
-        final copiedLen = await _streamCopyWithProgress(
-          source,
-          tmp,
-          expectedLen,
-          onProgress,
-        );
-        if (copiedLen != expectedLen) {
-          throw FileSystemException(
-            'Copied size mismatch ($copiedLen != $expectedLen)',
-            destFile.path,
-          );
-        }
-        await tmp.rename(destFile.path);
-      } catch (_) {
-        if (await tmp.exists()) {
-          try {
-            await tmp.delete();
-          } catch (_) {}
-        }
-        rethrow;
-      }
+      await _copyAndVerifyInto(source, destFile, expectedLen, onProgress);
     }
 
     final rootPath = p.normalize(rootDir.absolute.path);
@@ -485,11 +521,9 @@ class LocalDirectoryFilesystem implements IndexLockFilesystem {
     try {
       await _streamCopyWithProgress(source, dest, expectedLen, onProgress);
     } catch (_) {
-      if (await dest.exists()) {
-        try {
-          await dest.delete();
-        } catch (_) {}
-      }
+      try {
+        if (await dest.exists()) await dest.delete();
+      } catch (_) {}
       rethrow;
     }
   }

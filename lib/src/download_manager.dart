@@ -320,7 +320,11 @@ class DownloadManager {
           (task.status == DownloadTaskStatus.downloading ||
               task.status == DownloadTaskStatus.queued) &&
           !_httpHandles.containsKey(task.id)) {
-        _launchHttpTask(task);
+        if (await _hasCompletedStagingMedia(task.stagingDir)) {
+          await _organizeCompletedTask(task.id);
+        } else {
+          _launchHttpTask(task);
+        }
       }
     }
 
@@ -540,17 +544,36 @@ class DownloadManager {
     _syncPollTimer();
   }
 
-  /// Purpose: Resume a paused or failed download task.
+  /// Purpose: Resume a paused or failed download task, or re-run organization when completed staging files are already present.
   /// Inputs: Task `taskId`.
   /// Returns: Completion.
-  /// Side effects: Unpauses or re-submits the task in aria2/HTTP backend using existing staging files.
-  /// Notes: Re-enqueues transparently if aria2 restarted and forgot the old GID.
+  /// Side effects: Re-organizes completed staging files without re-downloading, or unpauses/re-submits the task in aria2/HTTP backend using existing staging files.
+  /// Notes: Re-enqueues transparently if aria2 restarted and forgot the old GID; avoids overwriting finished staged files after an organize/upload failure.
   Future<void> resume(String taskId) async {
     final idx = _tasks.indexWhere((t) => t.id == taskId);
     if (idx < 0) return;
     final task = _tasks[idx];
     if (task.status != DownloadTaskStatus.paused &&
         task.status != DownloadTaskStatus.failed) {
+      return;
+    }
+
+    final allowNonVideo =
+        task.status == DownloadTaskStatus.failed &&
+        (task.error?.startsWith('Failed to organize files:') ?? false);
+    if (!_isRemoteAria2 &&
+        await _hasCompletedStagingMedia(
+          task.stagingDir,
+          allowNonVideo: allowNonVideo,
+        )) {
+      final currentIdx = _tasks.indexWhere((t) => t.id == taskId);
+      if (currentIdx >= 0) {
+        _tasks[currentIdx] = _tasks[currentIdx].copyWith(
+          clearError: true,
+          updatedAt: _clock(),
+        );
+      }
+      await _organizeCompletedTask(taskId);
       return;
     }
 
@@ -986,14 +1009,15 @@ class DownloadManager {
   /// Purpose: Organize completed staging files for a task into `filesystem` and index them with sidecar subtitles.
   /// Inputs: Task `taskId`.
   /// Returns: Completion.
-  /// Side effects: Moves video and subtitle files out of staging, registers `LocalLibraryEntry` items, removes staging dir.
-  /// Notes: Handles both single-episode and multi-episode batch downloads cleanly.
+  /// Side effects: Copies video and subtitle files out of staging, verifies destination sizes, invokes `onEntryOrganized` / updates `_library`, deletes each entry's staged files only after publication succeeds, and removes the staging dir once all files finish.
+  /// Notes: Retains unorganized staging files and preserves previously recorded `outputs` when an error interrupts a single-file or batch task.
   Future<void> _organizeCompletedTask(String taskId) async {
     if (_organizingIds.contains(taskId)) return;
     final idx = _tasks.indexWhere((t) => t.id == taskId);
     if (idx < 0) return;
 
     _organizingIds.add(taskId);
+    final outputs = List<LocalMediaFile>.of(_tasks[idx].outputs);
     try {
       final targetLibId = _targetLibraryId;
       final targetLibName = _targetLibraryName;
@@ -1014,11 +1038,33 @@ class DownloadManager {
 
       final stagingPath = task.stagingDir;
       if (stagingPath == null || !await Directory(stagingPath).exists()) {
-        _tasks[idx] = task.copyWith(
-          status: DownloadTaskStatus.failed,
-          error: 'Completed download files are missing from staging',
-          updatedAt: _clock(),
-        );
+        if (outputs.isEmpty) {
+          final currentIdx = _tasks.indexWhere((t) => t.id == taskId);
+          if (currentIdx >= 0) {
+            _tasks[currentIdx] = _tasks[currentIdx].copyWith(
+              status: DownloadTaskStatus.failed,
+              transferSpeedBytes: 0,
+              error: 'Completed download files are missing from staging',
+              updatedAt: _clock(),
+            );
+          }
+          await _persist();
+          _emit();
+          return;
+        }
+        final now = _clock();
+        final currentIdx = _tasks.indexWhere((t) => t.id == taskId);
+        if (currentIdx >= 0) {
+          _tasks[currentIdx] = _tasks[currentIdx].copyWith(
+            status: DownloadTaskStatus.completed,
+            transferSpeedBytes: 0,
+            outputs: outputs,
+            clearStagingDir: true,
+            clearError: true,
+            completedAt: now,
+            updatedAt: now,
+          );
+        }
         await _persist();
         _emit();
         return;
@@ -1102,11 +1148,25 @@ class DownloadManager {
         _emit();
       }
 
+      if (selectedVideos.isEmpty && usablePaths.isEmpty && outputs.isEmpty) {
+        final currentIdx = _tasks.indexWhere((t) => t.id == taskId);
+        if (currentIdx >= 0) {
+          _tasks[currentIdx] = _tasks[currentIdx].copyWith(
+            status: DownloadTaskStatus.failed,
+            transferSpeedBytes: 0,
+            error: 'Completed download files are missing from staging',
+            updatedAt: _clock(),
+          );
+        }
+        await _persist();
+        _emit();
+        return;
+      }
+
       if (totalTransferBytes > 0) {
         reportTransferProgress(0);
       }
 
-      final outputs = <LocalMediaFile>[];
       final hint =
           task.anime ?? DownloadAnimeHint(title: task.title, episode: null);
       final isBatch = selectedVideos.length > 1;
@@ -1136,12 +1196,13 @@ class DownloadManager {
                 );
 
           final srcVideoAbs = stagingFs.resolveDirectLocalPath(relVideo)!;
+          final stagedFilesForEntry = <String>[srcVideoAbs];
           final videoLen = sizeByRel[relVideo] ?? 0;
           final finalVideoRel = await _filesystem.importLocalFile(
             srcVideoAbs,
             targetDir.relativeDir,
             targetDir.fileName,
-            moveSource: true,
+            moveSource: false,
             onProgress: (sent, _) => reportTransferProgress(sent),
           );
           completedBeforeFile += videoLen;
@@ -1149,8 +1210,16 @@ class DownloadManager {
           final finalVideoName = p.posix.basename(finalVideoRel);
           final finalVideoDir = p.posix.dirname(finalVideoRel);
           final finalVideoSize = await _filesystem.fileSize(finalVideoRel);
+          if (videoLen > 0
+              ? finalVideoSize != videoLen
+              : !await _filesystem.exists(finalVideoRel)) {
+            throw FileSystemException(
+              'Destination video size mismatch ($finalVideoSize != $videoLen)',
+              finalVideoRel,
+            );
+          }
 
-          // Move sidecar subtitles alongside the video, aligning episode prefix if `flatPrefixed`.
+          // Copy sidecar subtitles alongside the video, aligning episode prefix if `flatPrefixed`.
           final movedSubs = <LocalSubtitleFile>[];
           for (final sub in sidecars) {
             final srcSubAbs = stagingFs.resolveDirectLocalPath(
@@ -1166,9 +1235,19 @@ class DownloadManager {
               srcSubAbs,
               finalVideoDir == '.' ? '' : finalVideoDir,
               plannedSubName,
-              moveSource: true,
+              moveSource: false,
               onProgress: (sent, _) => reportTransferProgress(sent),
             );
+            final finalSubSize = await _filesystem.fileSize(finalSubRel);
+            if (sub.sizeBytes > 0
+                ? finalSubSize != sub.sizeBytes
+                : !await _filesystem.exists(finalSubRel)) {
+              throw FileSystemException(
+                'Destination subtitle size mismatch ($finalSubSize != ${sub.sizeBytes})',
+                finalSubRel,
+              );
+            }
+            stagedFilesForEntry.add(srcSubAbs);
             completedBeforeFile += sub.sizeBytes;
             reportTransferProgress(0);
             final finalSubName = p.posix.basename(finalSubRel);
@@ -1190,14 +1269,11 @@ class DownloadManager {
           final media = LocalMediaFile(
             relativePath: finalVideoRel,
             fileName: finalVideoName,
-            sizeBytes: finalVideoSize > 0
-                ? finalVideoSize
-                : (sizeByRel[relVideo] ?? 0),
+            sizeBytes: finalVideoSize > 0 ? finalVideoSize : videoLen,
             episode: ep,
             isExtra: isExtra,
             subtitles: movedSubs,
           );
-          outputs.add(media);
 
           final entry = LocalLibraryEntry(
             id: _idGenerator(),
@@ -1214,11 +1290,15 @@ class DownloadManager {
             releaseKey: task.releaseKey,
             addedAt: _clock(),
           );
+          if (onEntryOrganized != null) {
+            await onEntryOrganized!(entry);
+          }
           if (_manageInternalLibrary) {
             _upsertLibraryEntry(entry);
           }
-          if (onEntryOrganized != null) {
-            await onEntryOrganized!(entry);
+          outputs.add(media);
+          for (final stagedPath in stagedFilesForEntry) {
+            await _safeDeleteFile(stagedPath);
           }
         }
       } else if (usablePaths.isNotEmpty) {
@@ -1238,9 +1318,18 @@ class DownloadManager {
             srcAbs,
             dest.relativeDir,
             dest.fileName,
-            moveSource: true,
+            moveSource: false,
             onProgress: (sent, _) => reportTransferProgress(sent),
           );
+          final finalSize = await _filesystem.fileSize(finalRel);
+          if (fileLen > 0
+              ? finalSize != fileLen
+              : !await _filesystem.exists(finalRel)) {
+            throw FileSystemException(
+              'Destination file size mismatch ($finalSize != $fileLen)',
+              finalRel,
+            );
+          }
           completedBeforeFile += fileLen;
           reportTransferProgress(0);
           outputs.add(
@@ -1251,6 +1340,7 @@ class DownloadManager {
               episode: hint.episode,
             ),
           );
+          await _safeDeleteFile(srcAbs);
         }
       }
 
@@ -1285,6 +1375,8 @@ class DownloadManager {
       if (currentIdx >= 0) {
         _tasks[currentIdx] = _tasks[currentIdx].copyWith(
           status: DownloadTaskStatus.failed,
+          transferSpeedBytes: 0,
+          outputs: outputs,
           error: 'Failed to organize files: $e',
           updatedAt: _clock(),
         );
@@ -1702,21 +1794,29 @@ class DownloadManager {
     return removed;
   }
 
-  /// Purpose: Delete leftover staging folders that do not belong to any active or paused task.
-  /// Inputs: None.
+  /// Purpose: Delete leftover staging folders that do not belong to any active, paused, or failed task.
+  /// Inputs: Optional `preserveDirectoryNames` (case-insensitive directory basenames under `stagingRoot` to keep, e.g. active library transfer scratch folders).
   /// Returns: Number of orphan staging directories removed.
   /// Side effects: Deletes orphaned directories under `stagingRoot`.
-  /// Notes: Preserves active and paused task folders so resumable downloads are untouched.
-  Future<int> cleanupOrphanStaging() async {
+  /// Notes: Preserves active, paused, and failed task folders so resumable or unorganized downloads are never wiped before the user removes the task.
+  Future<int> cleanupOrphanStaging({
+    Set<String> preserveDirectoryNames = const {},
+  }) async {
     if (!await stagingRoot.exists()) return 0;
     final activeDirs = {
       for (final t in _tasks)
-        if (!t.isTerminal && t.stagingDir != null)
+        if ((!t.isTerminal || t.status == DownloadTaskStatus.failed) &&
+            t.stagingDir != null)
           p.normalize(Directory(t.stagingDir!).absolute.path).toLowerCase(),
+    };
+    final preservedNames = {
+      for (final name in preserveDirectoryNames) name.toLowerCase(),
     };
     var removed = 0;
     await for (final entity in stagingRoot.list(followLinks: false)) {
       if (entity is! Directory) continue;
+      final base = p.basename(entity.path).toLowerCase();
+      if (preservedNames.contains(base)) continue;
       final norm = p.normalize(entity.absolute.path).toLowerCase();
       if (!activeDirs.contains(norm)) {
         try {
@@ -1817,7 +1917,10 @@ class DownloadManager {
     return path;
   }
 
-  Future<bool> _hasCompletedStagingMedia(String? stagingDir) async {
+  Future<bool> _hasCompletedStagingMedia(
+    String? stagingDir, {
+    bool allowNonVideo = false,
+  }) async {
     if (stagingDir == null) return false;
     final dir = Directory(stagingDir);
     if (!await dir.exists()) return false;
@@ -1830,12 +1933,21 @@ class DownloadManager {
           fileExtension(f.relativePath) == 'part',
     );
     if (hasInProgressMarker) return false;
-    return files.any((f) => isVideoFile(f.relativePath));
+    return allowNonVideo
+        ? files.any((f) => !isIgnoredDownloadArtifact(f.relativePath))
+        : files.any((f) => isVideoFile(f.relativePath));
   }
 
   Future<void> _bestEffortSaveSession(Aria2RpcClient rpc) async {
     try {
       await rpc.saveSession();
+    } catch (_) {}
+  }
+
+  Future<void> _safeDeleteFile(String filePath) async {
+    try {
+      final f = File(filePath);
+      if (await f.exists()) await f.delete();
     } catch (_) {}
   }
 

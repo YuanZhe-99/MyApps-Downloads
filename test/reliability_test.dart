@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -208,6 +209,156 @@ void main() {
         );
         expect(File('${tmp.path}/file.mkv').existsSync(), isFalse);
       }
+    },
+  );
+
+  test(
+    'failed organize retains staging files, cleanup spares failed tasks, and resume reorganizes without redownloading',
+    () async {
+      final stateDir = Directory('${tmp.path}/dl_state')..createSync();
+      final stagingRoot = Directory('${tmp.path}/dl_stage')..createSync();
+      final libDir = Directory('${tmp.path}/dl_lib')..createSync();
+      final taskStage = Directory('${stagingRoot.path}/t1')..createSync();
+      final stagedVideo = File('${taskStage.path}/Show - 01.mkv')
+        ..writeAsStringSync('video-payload');
+      final stagedSub = File('${taskStage.path}/Show - 01.sc.ass')
+        ..writeAsStringSync('[Script Info]');
+
+      final now = DateTime.utc(2026, 12, 18);
+      File('${stateDir.path}/downloads_state.json').writeAsStringSync(
+        jsonEncode({
+          'version': 1,
+          'tasks': [
+            DownloadTask(
+              id: 't1',
+              uri: 'https://example.invalid/Show - 01.mkv',
+              kind: DownloadTargetKind.http,
+              title: 'Show - 01.mkv',
+              anime: const DownloadAnimeHint(
+                animeId: 'a1',
+                title: 'Show',
+                episode: 1,
+              ),
+              status: DownloadTaskStatus.organizing,
+              stagingDir: taskStage.path,
+              createdAt: now,
+              updatedAt: now,
+            ).toJson(),
+          ],
+        }),
+      );
+
+      var httpCalls = 0;
+      var failPublish = true;
+      final recorded = <LocalLibraryEntry>[];
+      final mgr = DownloadManager(
+        stateDir: stateDir,
+        stagingRoot: stagingRoot,
+        filesystem: LocalDirectoryFilesystem(libDir),
+        manageInternalLibrary: false,
+        httpBackend: HttpDownloadBackend(
+          client: MockClient((_) async {
+            httpCalls++;
+            return http.Response('unexpected', 500);
+          }),
+        ),
+        onEntryOrganized: (entry) async {
+          if (failPublish) throw StateError('SMB index locked');
+          recorded.add(entry);
+        },
+      );
+      addTearDown(mgr.dispose);
+      await mgr.initialize();
+
+      expect(mgr.snapshot.tasks.single.status, DownloadTaskStatus.failed);
+      expect(stagedVideo.existsSync(), isTrue);
+      expect(stagedSub.existsSync(), isTrue);
+      expect(recorded, isEmpty);
+
+      // Maintenance cleanup must preserve failed task staging and active transfer scratch dirs.
+      final orphan = Directory('${stagingRoot.path}/orphan')..createSync();
+      final transferScratch = Directory('${stagingRoot.path}/transfer_ltx1')
+        ..createSync();
+      final removed = await mgr.cleanupOrphanStaging(
+        preserveDirectoryNames: {'transfer_ltx1'},
+      );
+      expect(removed, 1);
+      expect(orphan.existsSync(), isFalse);
+      expect(transferScratch.existsSync(), isTrue);
+      expect(stagedVideo.existsSync(), isTrue);
+
+      // Resume reorganizes directly from staging without invoking HTTP again.
+      failPublish = false;
+      await mgr.resume('t1');
+      expect(httpCalls, 0);
+      expect(mgr.snapshot.tasks.single.status, DownloadTaskStatus.completed);
+      expect(recorded, hasLength(1));
+      expect(recorded.single.media.subtitles, hasLength(1));
+      expect(taskStage.existsSync(), isFalse);
+    },
+  );
+
+  test(
+    'empty staging directory fails instead of completing silently',
+    () async {
+      final stateDir = Directory('${tmp.path}/empty_state')..createSync();
+      final stagingRoot = Directory('${tmp.path}/empty_stage')..createSync();
+      final libDir = Directory('${tmp.path}/empty_lib')..createSync();
+      final taskStage = Directory('${stagingRoot.path}/t_empty')..createSync();
+      final now = DateTime.utc(2026, 12, 18);
+      File('${stateDir.path}/downloads_state.json').writeAsStringSync(
+        jsonEncode({
+          'version': 1,
+          'tasks': [
+            DownloadTask(
+              id: 't_empty',
+              uri: 'https://example.invalid/missing.mkv',
+              kind: DownloadTargetKind.http,
+              title: 'missing.mkv',
+              status: DownloadTaskStatus.organizing,
+              stagingDir: taskStage.path,
+              createdAt: now,
+              updatedAt: now,
+            ).toJson(),
+          ],
+        }),
+      );
+      final mgr = DownloadManager(
+        stateDir: stateDir,
+        stagingRoot: stagingRoot,
+        filesystem: LocalDirectoryFilesystem(libDir),
+      );
+      addTearDown(mgr.dispose);
+      await mgr.initialize();
+      expect(mgr.snapshot.tasks.single.status, DownloadTaskStatus.failed);
+    },
+  );
+
+  test(
+    'LocalDirectoryFilesystem cleans stale .importing remnants before copying',
+    () async {
+      final src = File('${tmp.path}/ep01.mkv')..writeAsStringSync('0123456789');
+      final destDir = Directory('${tmp.path}/dest_import')..createSync();
+      final legacyTmp = File('${destDir.path}/ep01.mkv.importing')
+        ..writeAsStringSync('stale1');
+      final dotTmp = File('${destDir.path}/.ep01.mkv.123456.importing')
+        ..writeAsStringSync('stale2');
+      final otherTmp = File('${destDir.path}/.ep02.mkv.123456.importing')
+        ..writeAsStringSync('keep');
+
+      final fs = LocalDirectoryFilesystem(destDir);
+      final rel = await fs.importLocalFile(
+        src.path,
+        '',
+        'ep01.mkv',
+        moveSource: false,
+      );
+      expect(rel, 'ep01.mkv');
+      expect(legacyTmp.existsSync(), isFalse);
+      expect(dotTmp.existsSync(), isFalse);
+      expect(otherTmp.existsSync(), isTrue);
+      expect(File('${destDir.path}/ep01.mkv').readAsStringSync(), '0123456789');
+      expect(isIgnoredDownloadArtifact('ep01.mkv.importing'), isTrue);
     },
   );
 }

@@ -25,6 +25,7 @@ const ignoredArtifactExtensions = <String>{
   'aria2',
   'part',
   'tmp',
+  'importing',
   'crdownload',
   'torrent',
   'nfo',
