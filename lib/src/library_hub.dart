@@ -66,13 +66,14 @@ class MediaLibraryHub {
   final Directory mirrorCacheDir;
   final String Function() _idGenerator;
   final DateTime Function() _clock;
+  final Duration _lockTtl;
   final Map<String, MountedMediaLibrary> _libraries = {};
 
   static int _seq = 0;
   static final Random _rng = Random();
 
   /// Purpose: Create a multi-library hub storing local mirror caches under `mirrorCacheDir`.
-  /// Inputs: Device-local `mirrorCacheDir` plus optional `idGenerator` and `clock`.
+  /// Inputs: Device-local `mirrorCacheDir` plus optional `idGenerator`, `clock`, and `lockTtl`.
   /// Returns: `MediaLibraryHub`.
   /// Side effects: None until libraries are mounted.
   /// Notes: Each mounted library persists its authoritative SQLite DB in `<LibraryRoot>/.myanime_index.db` (auto-migrating legacy `.myanime_index.json`).
@@ -80,8 +81,10 @@ class MediaLibraryHub {
     required this.mirrorCacheDir,
     String Function()? idGenerator,
     DateTime Function()? clock,
+    Duration lockTtl = defaultIndexLockTtl,
   }) : _idGenerator = idGenerator ?? _defaultId,
-       _clock = clock ?? (() => DateTime.now().toUtc());
+       _clock = clock ?? (() => DateTime.now().toUtc()),
+       _lockTtl = lockTtl;
 
   static String _defaultId() {
     final ts = DateTime.now().toUtc().microsecondsSinceEpoch.toRadixString(36);
@@ -119,6 +122,8 @@ class MediaLibraryHub {
       libraryName: profile.name,
       localMirrorFile: LibraryIndexDb.mirrorFileFor(mirrorCacheDir, cacheId),
       readOnly: profile.readOnly,
+      clock: _clock,
+      lockTtl: _lockTtl,
     );
     await db.load(online ? filesystem : null);
     final mounted = MountedMediaLibrary(
@@ -226,7 +231,12 @@ class MediaLibraryHub {
     if (!await lib.indexDb.save(lib.filesystem) ||
         !identical(lib, _libraries[libraryId]) ||
         lib.indexDb.byPath(entry.media.relativePath)?.id != entry.id) {
-      throw StateError('Library index was not saved. Check access and retry.');
+      final detail = lib.indexDb.lastSaveError;
+      throw StateError(
+        detail != null && detail.isNotEmpty
+            ? 'Library index was not saved ($detail)'
+            : 'Library index was not saved. Check access and retry.',
+      );
     }
   }
 
@@ -514,28 +524,37 @@ class MediaLibraryHub {
     return totalRemoved;
   }
 
-  /// Purpose: Remove an entry from its library's portable DB and optionally delete its backing files.
+  /// Purpose: Remove an entry from its library's portable DB and optionally delete its backing files after index persistence succeeds.
   /// Inputs: `entry` and `deleteFiles` flag.
-  /// Returns: `true` if removed.
-  /// Side effects: Deletes files when writable and requested; updates `.myanime_index.db` + SQLite mirror.
-  /// Notes: Never attempts file deletion on `readOnly` shares.
+  /// Returns: `true` if removed (and saved to the root index on writable online libraries); `false` if absent or root index save failed.
+  /// Side effects: Updates `.myanime_index.db` + SQLite mirror first on writable online libraries, rolls back in-memory removal if root save fails, and deletes backing files only after verified save.
+  /// Notes: Never deletes files on `readOnly` shares or when `.myanime_index.db` cannot be updated.
   Future<bool> deleteEntry(
     LocalLibraryEntry entry, {
     bool deleteFiles = true,
   }) async {
     final lib = _libraries[entry.libraryId];
     if (lib == null) return false;
-    if (deleteFiles && !lib.profile.readOnly && lib.filesystem != null) {
-      await lib.filesystem!.deleteFile(entry.media.relativePath);
-      for (final sub in entry.media.subtitles) {
+    final existing = lib.indexDb.byId(entry.id);
+    if (existing == null) return false;
+    final savedFp = lib.indexDb.fingerprintFor(existing.media.relativePath);
+    if (lib.indexDb.removeById(entry.id) == null) return false;
+    final mustPersistRoot =
+        lib.online && !lib.profile.readOnly && lib.filesystem != null;
+    final savedToRoot = await lib.indexDb.save(
+      lib.online ? lib.filesystem : null,
+    );
+    if (mustPersistRoot && !savedToRoot) {
+      lib.indexDb.restoreRemoved(existing, fingerprint: savedFp);
+      return false;
+    }
+    if (deleteFiles && mustPersistRoot) {
+      await lib.filesystem!.deleteFile(existing.media.relativePath);
+      for (final sub in existing.media.subtitles) {
         await lib.filesystem!.deleteFile(sub.relativePath);
       }
     }
-    final removed = lib.indexDb.removeById(entry.id) != null;
-    if (removed) {
-      await lib.indexDb.save(lib.filesystem);
-    }
-    return removed;
+    return true;
   }
 
   /// Order enabled libraries with local/SAF before SMB so offline local copies appear first.

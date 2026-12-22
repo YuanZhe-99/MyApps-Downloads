@@ -156,13 +156,23 @@ abstract interface class DownloadFilesystem {
 
 const indexLockName = '.myanime_index.lock';
 
+/// Default lease lifetime before an abandoned `.myanime_index.lock` may be reclaimed.
+const defaultIndexLockTtl = Duration(seconds: 60);
+
 abstract interface class IndexLockFilesystem implements DownloadFilesystem {
   /// Purpose: Reserve exclusive index publication across devices.
-  /// Inputs: None.
+  /// Inputs: Optional UTF-8 `payload` storing lock owner token and UTC timestamp.
   /// Returns: Whether the lock was created.
-  /// Side effects: Creates a root sidecar.
+  /// Side effects: Creates a root sidecar exclusively and writes `payload` when provided.
   /// Notes: The owner releases it via deleteSidecarFile.
-  Future<bool> tryLockIndex();
+  Future<bool> tryLockIndex({String? payload});
+
+  /// Purpose: Query the last-modified UTC timestamp of `.myanime_index.lock` for stale-lock recovery.
+  /// Inputs: None.
+  /// Returns: UTC modification time, or null when the lock is absent or unreadable.
+  /// Side effects: Reads lock file metadata from the library root.
+  /// Notes: Allows safe expiry of legacy empty lock files left by crashed writers.
+  Future<DateTime?> indexLockModifiedAt();
 }
 
 /// POSIX implementation of `DownloadFilesystem` backed by a normal host `Directory`.
@@ -176,19 +186,46 @@ class LocalDirectoryFilesystem implements IndexLockFilesystem {
   /// Notes: Enforces strict root containment against `..` traversal.
   const LocalDirectoryFilesystem(this.rootDir);
 
-  /// Purpose: Acquire an exclusive root lock using create-new semantics.
-  /// Inputs: None.
+  /// Purpose: Acquire an exclusive root lock using create-new semantics and optional lease payload.
+  /// Inputs: Optional UTF-8 `payload` written immediately after exclusive creation.
   /// Returns: False on contention.
-  /// Side effects: Creates the lock file.
+  /// Side effects: Creates the lock file and writes `payload` when supplied; removes lock if writing fails.
   /// Notes: Never overwrite another writer's lock.
   @override
-  Future<bool> tryLockIndex() async {
+  Future<bool> tryLockIndex({String? payload}) async {
     await rootDir.create(recursive: true);
+    final lockFile = _resolveSidecarFile(indexLockName);
     try {
-      await _resolveSidecarFile(indexLockName).create(exclusive: true);
-      return true;
+      await lockFile.create(exclusive: true);
     } on PathExistsException {
       return false;
+    }
+    if (payload != null && payload.isNotEmpty) {
+      try {
+        await lockFile.writeAsString(payload, flush: true);
+      } catch (_) {
+        try {
+          if (await lockFile.exists()) await lockFile.delete();
+        } catch (_) {}
+        rethrow;
+      }
+    }
+    return true;
+  }
+
+  /// Purpose: Return the UTC modification time of `.myanime_index.lock` when present.
+  /// Inputs: None.
+  /// Returns: UTC `DateTime` or null when absent or unreadable.
+  /// Side effects: Calls `File.stat()`.
+  /// Notes: Enables safe stale-lock expiry for legacy empty locks.
+  @override
+  Future<DateTime?> indexLockModifiedAt() async {
+    try {
+      final stat = await _resolveSidecarFile(indexLockName).stat();
+      if (stat.type == FileSystemEntityType.notFound) return null;
+      return stat.modified.toUtc();
+    } catch (_) {
+      return null;
     }
   }
 
@@ -610,16 +647,22 @@ class LocalDirectoryFilesystem implements IndexLockFilesystem {
 
   @override
   Future<bool> writeSidecarBytes(String fileName, Uint8List bytes) async {
+    File? tmp;
     try {
       final f = _resolveSidecarFile(fileName);
       await f.parent.create(recursive: true);
-      final tmp = File(
+      tmp = File(
         '${f.path}.${DateTime.now().microsecondsSinceEpoch}.tmp',
       );
       await tmp.writeAsBytes(bytes, flush: true);
       await tmp.rename(f.path);
       return true;
     } catch (_) {
+      if (tmp != null) {
+        try {
+          if (await tmp.exists()) await tmp.delete();
+        } catch (_) {}
+      }
       return false;
     }
   }

@@ -99,6 +99,10 @@ class LibraryIndexDb {
   final File? localMirrorFile;
   final File? legacyJsonMirrorFile;
   final bool readOnly;
+  final DateTime Function() _clock;
+  final Duration _lockTtl;
+  static final Random _staleReclaimRng = Random();
+  static const _maxFutureClockSkew = Duration(minutes: 5);
 
   DateTime _updatedAt = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
   final Map<String, LocalLibraryEntry> _byLowerPath = {};
@@ -114,6 +118,7 @@ class LibraryIndexDb {
   int _revision = 0;
   bool _hadRoot = false;
   Map<String, LocalLibraryEntry> _base = {};
+  String? _lastSaveError;
   static Future<void> _queue = Future.value();
 
   /// Purpose: Serialize mirror operations, including remounts and SAF writes.
@@ -147,7 +152,7 @@ class LibraryIndexDb {
   bool _migratedFromLegacyJson = false;
 
   /// Purpose: Create a portable SQLite index DB bound to one media library and optional local mirror file.
-  /// Inputs: `libraryId`, `libraryName`, optional `localMirrorFile` (`.db`), optional `legacyJsonMirrorFile` (`.json`), and `readOnly` flag.
+  /// Inputs: `libraryId`, `libraryName`, optional `localMirrorFile` (`.db`), optional `legacyJsonMirrorFile` (`.json`), `readOnly` flag, optional UTC `clock`, and optional `lockTtl`.
   /// Returns: `LibraryIndexDb`.
   /// Side effects: None until `load()` / `save()`.
   /// Notes: Never enters WebDAV sync, backups, or ZIP exports.
@@ -157,8 +162,12 @@ class LibraryIndexDb {
     this.localMirrorFile,
     File? legacyJsonMirrorFile,
     this.readOnly = false,
+    DateTime Function()? clock,
+    Duration lockTtl = defaultIndexLockTtl,
   }) : legacyJsonMirrorFile =
-           legacyJsonMirrorFile ?? _defaultLegacyMirrorFor(localMirrorFile);
+           legacyJsonMirrorFile ?? _defaultLegacyMirrorFor(localMirrorFile),
+       _clock = clock ?? (() => DateTime.now().toUtc()),
+       _lockTtl = lockTtl;
 
   static File? _defaultLegacyMirrorFor(File? mirror) {
     if (mirror == null) return null;
@@ -173,6 +182,9 @@ class LibraryIndexDb {
 
   /// Whether the most recent `save()` or migration wrote `<LibraryRoot>/.myanime_index.db`.
   bool get wroteToLibraryRoot => _wroteToLibraryRoot;
+
+  /// Diagnostic reason for the most recent unsuccessful `save()`, or null if the last save succeeded.
+  String? get lastSaveError => _lastSaveError;
 
   /// Whether `load()` automatically migrated legacy `.myanime_index.json` / `index_*.json` data into SQLite.
   bool get migratedFromLegacyJson => _migratedFromLegacyJson;
@@ -353,11 +365,12 @@ class LibraryIndexDb {
     if (needsRemoteDbMigration) {
       final bytes =
           materializedDbBytes ?? await _materializeCurrentSqliteBytes();
-      final wrote = await _locked(filesystem, () async {
+      final wrote = await _locked(filesystem, (lockToken) async {
         final current = await filesystem.readSidecarBytes(
           libraryIndexDbFileName,
         );
         if (!_sameBytes(current, remoteDbSnap?.rawBytes)) return false;
+        if (!await _ownsLock(filesystem, lockToken)) return false;
         return _publish(filesystem, bytes);
       });
       _hadRoot = _hadRoot || wrote;
@@ -430,6 +443,35 @@ class LibraryIndexDb {
       _dirtyFingerprintPaths.add(key);
     }
     _updatedAt = DateTime.now().toUtc();
+    _rebuildIndexes();
+  }
+
+  /// Purpose: Return the cached file fingerprint for `relativePath`, if present.
+  /// Inputs: Forward-slash `relativePath`.
+  /// Returns: `IndexedFileFingerprint` or null.
+  /// Side effects: None.
+  /// Notes: Used when rolling back an unsaved removal.
+  IndexedFileFingerprint? fingerprintFor(String relativePath) =>
+      _fingerprints[relativePath.replaceAll('\\', '/').toLowerCase()];
+
+  /// Purpose: Restore a previously removed entry in memory when persisting the deletion failed.
+  /// Inputs: Original `entry` and optional previous `fingerprint`.
+  /// Returns: None.
+  /// Side effects: Reinserts `entry` into in-memory indexes, clears its pending removal marker, and marks local mirror for full refresh.
+  /// Notes: Preserves exact object identity with `_base` so later rebases treat the entry as unchanged.
+  void restoreRemoved(
+    LocalLibraryEntry entry, {
+    IndexedFileFingerprint? fingerprint,
+  }) {
+    final key = entry.media.relativePath.replaceAll('\\', '/').toLowerCase();
+    _byLowerPath[key] = entry;
+    _removedEntryPaths.remove(key);
+    _dirtyEntryPaths.remove(key);
+    _dirtyFingerprintPaths.remove(key);
+    if (fingerprint != null) {
+      _fingerprints[key] = fingerprint;
+    }
+    _syncedWithMirrorDb = false;
     _rebuildIndexes();
   }
 
@@ -544,20 +586,33 @@ class LibraryIndexDb {
   /// Purpose: Commit pending changes to the local SQLite mirror DB and (when writable) push `<LibraryRoot>/.myanime_index.db`.
   /// Inputs: Mounted `filesystem` (optional when offline).
   /// Returns: `true` if written to the portable SQLite sidecar in the library root.
-  /// Side effects: Runs an ACID SQLite transaction on local mirror `.db` and atomically writes `.myanime_index.db` to library root.
-  /// Notes: Publish only after reconciling the latest root under the writer lock.
+  /// Side effects: Runs an ACID SQLite transaction on local mirror `.db`, acquires/reclaims `.myanime_index.lock`, atomically writes `.myanime_index.db`, and records `lastSaveError` on failure.
+  /// Notes: Publish only after reconciling the latest root and confirming lock ownership.
   Future<bool> save(DownloadFilesystem? filesystem) => _serialized(() async {
     _wroteToLibraryRoot = false;
+    _lastSaveError = null;
     if (readOnly || filesystem == null) {
       await _commitToLocalSqliteAndReadBytes();
+      _lastSaveError = readOnly
+          ? 'Library is read-only.'
+          : 'Library is offline.';
       return false;
     }
-    return _wroteToLibraryRoot = await _locked(filesystem, () async {
+    return _wroteToLibraryRoot = await _locked(filesystem, (lockToken) async {
       final bytes = await filesystem.readSidecarBytes(libraryIndexDbFileName);
       final latest = bytes == null ? null : await _parseSqliteBytes(bytes);
-      if (latest == null && (bytes != null || _hadRoot)) return false;
+      if (latest == null && (bytes != null || _hadRoot)) {
+        _lastSaveError = bytes != null
+            ? 'Remote $libraryIndexDbFileName is unreadable or corrupted.'
+            : 'Remote $libraryIndexDbFileName is missing unexpectedly.';
+        return false;
+      }
       if (latest != null) {
-        if (_hadRoot && _uuid != null && latest.uuid != _uuid) return false;
+        if (_hadRoot && _uuid != null && latest.uuid != _uuid) {
+          _lastSaveError =
+              'Remote library index identity changed. Refresh the library and retry.';
+          return false;
+        }
         if (latest.revision != _revision ||
             latest.uuid != _uuid ||
             latest.uuid == null) {
@@ -570,12 +625,21 @@ class LibraryIndexDb {
       _revision++;
       final committed = Map.of(_byLowerPath);
       final output = await _commitToLocalSqliteAndReadBytes();
+      if (!await _ownsLock(filesystem, lockToken)) {
+        _revision--;
+        _lastSaveError =
+            'Library index lock was lost before saving. Retry.';
+        return false;
+      }
       if (!await _publish(filesystem, output)) {
         _revision--;
+        _lastSaveError =
+            'Failed to write or verify $libraryIndexDbFileName. Check access and retry.';
         return false;
       }
       _base = committed;
       _hadRoot = true;
+      _lastSaveError = null;
       return true;
     });
   });
@@ -642,26 +706,176 @@ class LibraryIndexDb {
     _rebuildIndexes();
   }
 
-  /// Purpose: Exclude competing writers for a bounded time.
-  /// Inputs: Root filesystem and critical section.
+  /// Purpose: Parse optional JSON lease metadata from `.myanime_index.lock` raw bytes.
+  /// Inputs: Raw UTF-8 lock file bytes (may be empty for legacy locks).
+  /// Returns: Parsed `(token, createdAt)` record with null fields when absent or legacy.
+  /// Side effects: None.
+  /// Notes: Legacy 0-byte locks yield `(token: null, createdAt: null)` and expire via file mtime.
+  static ({String? token, DateTime? createdAt}) _parseLockPayloadBytes(
+    Uint8List? bytes,
+  ) {
+    if (bytes == null || bytes.isEmpty) {
+      return (token: null, createdAt: null);
+    }
+    try {
+      final raw = utf8.decode(bytes);
+      if (raw.trim().isEmpty) return (token: null, createdAt: null);
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return (token: null, createdAt: null);
+      final rawToken = decoded['token'];
+      final token = rawToken is String && rawToken.isNotEmpty ? rawToken : null;
+      final rawCreated = decoded['createdAt'];
+      final createdAt = rawCreated is String
+          ? DateTime.tryParse(rawCreated)?.toUtc()
+          : null;
+      return (token: token, createdAt: createdAt);
+    } catch (_) {
+      return (token: null, createdAt: null);
+    }
+  }
+
+  /// Purpose: Determine the effective UTC timestamp of an existing index lock while defending against NAS clock skew.
+  /// Inputs: Current UTC `now`, optional JSON `payloadCreatedAt`, and optional filesystem `fileModifiedAt`.
+  /// Returns: Effective UTC timestamp or null if neither timestamp is available.
+  /// Side effects: None.
+  /// Notes: Ignores timestamps far in the future (`> now + 5m`) so a misconfigured NAS clock cannot block expiry.
+  static DateTime? _effectiveLockTimestamp({
+    required DateTime now,
+    required DateTime? payloadCreatedAt,
+    required DateTime? fileModifiedAt,
+  }) {
+    if (payloadCreatedAt != null && fileModifiedAt != null) {
+      final futureCutoff = now.add(_maxFutureClockSkew);
+      final validCreated = !payloadCreatedAt.isAfter(futureCutoff);
+      final validMtime = !fileModifiedAt.isAfter(futureCutoff);
+      if (validCreated && validMtime) {
+        return payloadCreatedAt.isAfter(fileModifiedAt)
+            ? payloadCreatedAt
+            : fileModifiedAt;
+      }
+      if (validCreated) return payloadCreatedAt;
+      if (validMtime) return fileModifiedAt;
+      return payloadCreatedAt;
+    }
+    return payloadCreatedAt ?? fileModifiedAt;
+  }
+
+  /// Purpose: Check whether an existing `.myanime_index.lock` has exceeded `_lockTtl`.
+  /// Inputs: Existing lock bytes and filesystem modification time.
+  /// Returns: `true` if the lock's effective age is at least `_lockTtl`.
+  /// Side effects: Reads `_clock()`.
+  /// Notes: Returns `false` if no trustworthy timestamp exists.
+  bool _isLockStale(Uint8List? bytes, DateTime? fileModifiedAt) {
+    final now = _clock().toUtc();
+    final parsed = _parseLockPayloadBytes(bytes);
+    final ts = _effectiveLockTimestamp(
+      now: now,
+      payloadCreatedAt: parsed.createdAt,
+      fileModifiedAt: fileModifiedAt,
+    );
+    if (ts == null) return false;
+    return now.difference(ts) >= _lockTtl;
+  }
+
+  /// Purpose: Confirm this writer still owns `.myanime_index.lock` right before publishing `.myanime_index.db`.
+  /// Inputs: Mounted `fs` and this writer's `lockToken` (null when lockless).
+  /// Returns: `true` when lockless or when the root lock still carries `lockToken`.
+  /// Side effects: Reads `.myanime_index.lock` from `fs`.
+  /// Notes: Prevents a stalled writer from overwriting the index after another device reclaimed an expired lock.
+  Future<bool> _ownsLock(DownloadFilesystem fs, String? lockToken) async {
+    if (lockToken == null || fs is! IndexLockFilesystem) return true;
+    final rawBytes = await fs.readSidecarBytes(indexLockName);
+    if (rawBytes == null) return false;
+    return _parseLockPayloadBytes(rawBytes).token == lockToken;
+  }
+
+  /// Purpose: Release `.myanime_index.lock` only if it still belongs to `token`, retrying transient deletion errors.
+  /// Inputs: `fs` and owned lock `token`.
+  /// Returns: Completion.
+  /// Side effects: Deletes `.myanime_index.lock` up to 3 attempts when still owned by `token`.
+  /// Notes: Uses `readSidecarBytes` so transient I/O errors trigger retries instead of exiting prematurely.
+  Future<void> _releaseLock(IndexLockFilesystem fs, String token) async {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        final rawBytes = await fs.readSidecarBytes(indexLockName);
+        if (rawBytes == null) return;
+        final currentToken = _parseLockPayloadBytes(rawBytes).token;
+        if (currentToken != null && currentToken != token) {
+          return;
+        }
+        if (await fs.deleteSidecarFile(indexLockName)) return;
+      } catch (_) {}
+      if (attempt < 2) {
+        await Future<void>.delayed(Duration(milliseconds: 100 * (attempt + 1)));
+      }
+    }
+  }
+
+  /// Purpose: Exclude competing writers for a bounded time and safely reclaim expired `.myanime_index.lock` files.
+  /// Inputs: Root filesystem and critical section receiving the held lock token (null when lockless).
   /// Returns: False if busy, otherwise the operation result.
-  /// Side effects: Creates and releases the shared lock.
-  /// Notes: SAF has only the process queue.
+  /// Side effects: Creates `.myanime_index.lock` with lease metadata, removes stale locks after re-verification, and releases with retries.
+  /// Notes: SAF has only the process queue; legacy empty locks expire by modification timestamp.
   Future<bool> _locked(
     DownloadFilesystem fs,
-    Future<bool> Function() action,
+    Future<bool> Function(String? lockToken) action,
   ) async {
-    if (fs is! IndexLockFilesystem) return action();
+    if (fs is! IndexLockFilesystem) return action(null);
+    final token = _newUuid();
+    var reclaimedStale = false;
     for (var attempt = 0; attempt < 20; attempt++) {
-      if (await fs.tryLockIndex()) {
+      final payload = jsonEncode({
+        'token': token,
+        'createdAt': _clock().toUtc().toIso8601String(),
+      });
+      if (await fs.tryLockIndex(payload: payload)) {
         try {
-          return await action();
+          return await action(token);
         } finally {
-          await fs.deleteSidecarFile(indexLockName);
+          await _releaseLock(fs, token);
         }
       }
+
+      if (!reclaimedStale) {
+        Uint8List? existingBytes;
+        DateTime? existingMtime;
+        var inspected = false;
+        try {
+          existingBytes = await fs.readSidecarBytes(indexLockName);
+          existingMtime = await fs.indexLockModifiedAt();
+          inspected = true;
+        } catch (_) {}
+        if (inspected) {
+          if (existingBytes == null && existingMtime == null) {
+            continue;
+          }
+          if (_isLockStale(existingBytes, existingMtime)) {
+            await Future<void>.delayed(
+              Duration(milliseconds: 15 + _staleReclaimRng.nextInt(35)),
+            );
+            try {
+              final confirmBytes = await fs.readSidecarBytes(indexLockName);
+              final confirmMtime = await fs.indexLockModifiedAt();
+              if (confirmBytes == null && confirmMtime == null) {
+                continue;
+              }
+              if (_sameBytes(existingBytes, confirmBytes) &&
+                  existingMtime == confirmMtime &&
+                  _isLockStale(confirmBytes, confirmMtime)) {
+                if (await fs.deleteSidecarFile(indexLockName)) {
+                  reclaimedStale = true;
+                  continue;
+                }
+              }
+            } catch (_) {}
+          }
+        }
+      }
+
       await Future<void>.delayed(const Duration(milliseconds: 100));
     }
+    _lastSaveError =
+        'Library index lock ($indexLockName) is held by another writer. Retry shortly.';
     return false;
   }
 
