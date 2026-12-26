@@ -1,5 +1,9 @@
 # MyApps-Downloads
 
+## 1.2.4
+
+The download manager checks task and library snapshots independently, keeping unchanged files in place. It restores missing files and detects same-size replacements, even when the modification time matches. Failed saves leave the previous destination intact, clean up their own temporary files and allow the next save to retry. Changed snapshots still flush before publication.
+
 ## 1.2.3
 
 Added lease-based stale-lock recovery for `.myanime_index.lock` (`defaultIndexLockTtl = 60s`): `IndexLockFilesystem.tryLockIndex` writes JSON lease metadata (`token` + UTC `createdAt`), `indexLockModifiedAt` allows safe expiry of legacy empty locks left by pre-1.2.3 writers (while ignoring future-skewed NAS timestamps when a JSON `createdAt` is present), `_locked()` re-verifies stale locks after a short jitter before reclaiming them, `save()` confirms lock ownership before publishing `.myanime_index.db`, and `_releaseLock()` checks the owner token and retries transient deletion errors up to 3 times. `LibraryIndexDb.lastSaveError` records the exact cause of any failed root save and is surfaced in `MediaLibraryHub.recordEntry`. `MediaLibraryHub.deleteEntry()` now persists `.myanime_index.db` before deleting backing video/subtitle files on writable online libraries and rolls back in-memory removal via `restoreRemoved()` if root persistence fails. `LocalDirectoryFilesystem.writeSidecarBytes` also cleans up temporary `.tmp` files if writing or renaming fails.

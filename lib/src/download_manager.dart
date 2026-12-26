@@ -2047,7 +2047,8 @@ class DownloadManager {
       'version': 1,
       'entries': [for (final e in _library) e.toJson()],
     });
-    _persistChain = _persistChain.then((_) async {
+    // The previous caller keeps its error. Let the next snapshot retry.
+    _persistChain = _persistChain.catchError((Object _) {}).then((_) async {
       await _atomicWrite(_tasksFile, tasksJson);
       await _atomicWrite(_libraryFile, libJson);
     });
@@ -2055,17 +2056,39 @@ class DownloadManager {
   }
 
   Future<void> _atomicWrite(File target, String content) async {
+    final bytes = utf8.encode(content);
+    // Other managers can replace either file, even with the same size and mtime.
+    if (await _matchesFile(target, bytes)) return;
+
     await target.parent.create(recursive: true);
-    final tmp = File(
-      '${target.path}.${DateTime.now().microsecondsSinceEpoch}.tmp',
-    );
-    await tmp.writeAsString(content, flush: true);
+    final tmp = File('${target.path}.$pid.${_defaultId()}.tmp');
+    await tmp.create(exclusive: true);
     try {
+      await tmp.writeAsBytes(bytes, flush: true);
+      // Never delete the destination on failure. It may belong to another writer.
       await tmp.rename(target.path);
+    } catch (_) {
+      try {
+        await tmp.delete();
+      } on FileSystemException {
+        // Preserve the original write or rename error.
+      }
+      rethrow;
+    }
+  }
+
+  Future<bool> _matchesFile(File target, List<int> bytes) async {
+    try {
+      if (await target.length() != bytes.length) return false;
+      final current = await target.readAsBytes();
+      if (current.length != bytes.length) return false;
+      for (var i = 0; i < bytes.length; i++) {
+        if (current[i] != bytes[i]) return false;
+      }
+      return true;
     } on FileSystemException {
-      // Windows rename over existing file fallback.
-      if (await target.exists()) await target.delete();
-      await tmp.rename(target.path);
+      // Missing or unreadable files still need the normal write attempt.
+      return false;
     }
   }
 }
